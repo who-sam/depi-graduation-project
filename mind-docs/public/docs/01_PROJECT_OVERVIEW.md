@@ -1,9 +1,9 @@
 # MIND Project - Complete Overview
 
-**Document Version:** 1.0  
-**Last Updated:** December 2025  
+**Document Version:** 1.1  
+**Last Updated:** December 2026  
 **Author:** Hossam Rashed  
-**Project:** Multi-Pod Note Management Application
+**Project:** DEPI DevOps team capstone (Jul–Dec 2025)
 
 ---
 
@@ -16,35 +16,35 @@
 5. [Technology Stack Justification](#technology-stack-justification)
 6. [Key Features and Capabilities](#key-features-and-capabilities)
 7. [Project Structure](#project-structure)
-8. [Stakeholders and Roles](#stakeholders-and-roles)
-9. [Success Metrics](#success-metrics)
+8. [Team and Roles](#team-and-roles)
+9. [Project Outcomes](#project-outcomes)
 10. [Future Roadmap](#future-roadmap)
 
 ---
 
 ## Executive Summary
 
-**MIND (Multi-Pod Note Management Application)** is a production-grade, cloud-native demonstration project that showcases modern DevOps practices and full-stack development capabilities. The project implements a complete note-taking application deployed on AWS Elastic Kubernetes Service (EKS) with comprehensive CI/CD automation.
+**MIND** is a small notes application used as the workload for the DEPI DevOps team capstone (Jul–Dec 2025). The goal of the project was to practice the full DevOps lifecycle: Terraform for AWS infrastructure, Jenkins for CI, ArgoCD for GitOps delivery to AWS Elastic Kubernetes Service (EKS), and Prometheus/Grafana for monitoring.
+
+It is a learning project, not a production system. The sections below describe what is actually implemented and call out what is not.
 
 ### Key Highlights
 
-- **Full-Stack Application**: Modern React frontend communicating with a high-performance Go backend
-- **Cloud-Native Architecture**: Containerized microservices running on Kubernetes
-- **Infrastructure as Code**: Complete AWS infrastructure managed through Terraform
-- **Automated CI/CD**: End-to-end automation from code commit to production deployment
-- **Production-Ready**: Multi-zone deployment, encryption, monitoring, and scalability built-in
+- **Full-Stack Application**: React frontend talking to a Go (Gin) REST API backed by PostgreSQL
+- **Containerized**: Three components (frontend, backend, database) running as Kubernetes Deployments
+- **Infrastructure as Code**: VPC, IAM, security groups, EKS and Helm releases (ArgoCD, kube-prometheus-stack) managed by Terraform
+- **CI/CD**: Jenkins builds and pushes images and updates the manifests repo; ArgoCD syncs the manifests to the cluster
+- **Multi-AZ nodes**: Worker nodes spread over two availability zones (the database itself is a single replica)
 
 ### Project Scale
 
 | Metric | Value |
 |--------|-------|
-| **Total Repositories** | 4 separate Git repositories |
-| **Infrastructure Components** | VPC, EKS, EC2, ELB, RDS-compatible PostgreSQL |
-| **Application Services** | 3 (Frontend, Backend, Database) |
-| **Kubernetes Pods** | 6+ (2 frontend, 2 backend, 1+ database, monitoring) |
-| **AWS Resources** | 40+ managed resources via Terraform |
-| **Pipeline Stages** | 3 automated pipelines (Infrastructure, CI, CD) |
-| **Deployment Time** | 25-35 minutes (initial), 8-12 minutes (updates) |
+| **Repositories** | 4 Git repositories (plus an umbrella repo with submodules) |
+| **Infrastructure Components** | VPC, EKS, EC2 worker nodes, Classic ELBs, EBS volumes, KMS, S3 state |
+| **Application Components** | 3 (frontend, backend, PostgreSQL) |
+| **Application Pods** | 5 (2 frontend, 2 backend, 1 PostgreSQL) |
+| **Pipelines** | Terraform (Jenkins, manual), CI (Jenkins, on push), CD (ArgoCD) |
 
 ---
 
@@ -54,10 +54,9 @@
 
 The MIND project was created as a comprehensive demonstration of DevOps engineering capabilities, combining cloud infrastructure management, containerization, orchestration, and automation practices. It serves multiple purposes:
 
-1. **Educational Demonstration**: Showcases industry-standard DevOps practices
-2. **Portfolio Project**: Demonstrates practical expertise in cloud-native technologies
-3. **Reference Implementation**: Provides a template for production-grade deployments
-4. **Skills Validation**: Proves proficiency across the entire DevOps toolchain
+1. **Capstone Project**: Team project for the DEPI DevOps track
+2. **Learning Exercise**: Hands-on practice with Terraform, Jenkins, Docker, Kubernetes and ArgoCD
+3. **Portfolio Project**: A concrete, inspectable example of the toolchain working end to end
 
 ### Problem Statement
 
@@ -69,7 +68,7 @@ Modern software development requires seamless integration between development, i
 - Observable, maintainable systems
 - Cost-effective cloud resource utilization
 
-MIND addresses these needs by implementing a complete, production-ready system that demonstrates solutions to these challenges.
+MIND works through these concerns end to end at small scale. Several production concerns (TLS, autoscaling, database HA and backups) are deliberately out of scope and listed under [Future Roadmap](#future-roadmap).
 
 ### Target Audience
 
@@ -87,32 +86,25 @@ This project and its documentation serve:
 
 ### Primary Objectives
 
-**1. Demonstrate Technical Proficiency**
-- Showcase expertise across infrastructure, backend, frontend, and DevOps domains
-- Prove ability to architect and implement production-grade systems
-- Validate understanding of cloud-native best practices
+**1. Practice the DevOps Toolchain**
+- Provision AWS infrastructure with Terraform modules
+- Build, scan and publish container images from a Jenkins pipeline
+- Deliver to Kubernetes with a GitOps workflow (ArgoCD)
 
-**2. Establish Automation Excellence**
-- Implement fully automated infrastructure provisioning
-- Create zero-touch deployment pipelines
-- Enable GitOps-based continuous delivery
+**2. Automate the Path from Commit to Cluster**
+- A push to the application repo builds new images and updates the manifests automatically
+- ArgoCD picks up manifest changes without manual `kubectl apply`
 
-**3. Ensure Production Readiness**
-- Build secure, scalable, and maintainable systems
-- Implement monitoring and observability
-- Design for high availability and disaster recovery
-
-**4. Optimize Cost Efficiency**
-- Utilize appropriate resource sizing
-- Implement auto-scaling to match demand
-- Leverage spot instances where applicable
+**3. Learn Operational Basics**
+- Monitoring with Prometheus and Grafana
+- Handling secrets without committing them to Git
+- Tearing infrastructure down to control cost
 
 ### Secondary Objectives
 
-- **Knowledge Transfer**: Comprehensive documentation for team onboarding
-- **Reusability**: Modular design enabling component reuse
-- **Compliance**: Security and best practice adherence
-- **Maintainability**: Clean code and infrastructure as code principles
+- **Documentation**: Written guides for each part of the system
+- **Modularity**: Separate Terraform modules and separate repositories per concern
+- **Teamwork**: Splitting work across a team using several repositories
 
 ---
 
@@ -127,14 +119,15 @@ The MIND system follows a three-tier architecture deployed on AWS:
 │                     AWS Cloud (us-east-1)                       │
 │                                                                 │
 │  ┌───────────────────────────────────────────────────────────┐  │
-│  │           Amazon EKS Cluster (Kubernetes 1.31)            │  │
+│  │           Amazon EKS Cluster (Kubernetes 1.34)            │  │
 │  │                                                           │  │
 │  │   ┌──────────────┐    ┌──────────────┐    ┌───────────┐   │  │
 │  │   │  Presentation│    │   Business   │    │    Data   │   │  │
 │  │   │     Layer    │───▶│     Logic    │───▶│   Layer   │   │  │
 │  │   │              │    │              │    │           │   │  │
 │  │   │ React + Nginx│    │   Go + Gin   │    │PostgreSQL │   │  │
-│  │   │  2 Replicas  │    │  2 Replicas  │    │StatefulSet│   │  │
+│  │   │  2 Replicas  │    │  2 Replicas  │    │Deployment │   │  │
+│  │   │              │    │              │    │1 rep + PVC│   │  │
 │  │   └──────────────┘    └──────────────┘    └───────────┘   │  │
 │  │                                                           │  │
 │  └───────────────────────────────────────────────────────────┘  │
@@ -145,7 +138,7 @@ The MIND system follows a three-tier architecture deployed on AWS:
 │  │  • Public Subnets (us-east-1a, us-east-1b)                │  │
 │  │  • Private Subnets (us-east-1a, us-east-1b)               │  │
 │  │  • Internet Gateway                                       │  │
-│  │  • NAT Gateway                                            │  │
+│  │  • NAT Gateway (one per AZ)                               │  │
 │  │  • Route Tables & Security Groups                         │  │
 │  └───────────────────────────────────────────────────────────┘  │
 │                                                                 │
@@ -159,26 +152,28 @@ The MIND system follows a three-tier architecture deployed on AWS:
 - Backend manages business logic and data validation
 - Database layer focuses on data persistence
 
-**2. Scalability by Design**
-- Horizontal pod autoscaling for compute layers
-- Persistent volumes for stateful workloads
-- Load balancing across multiple availability zones
+**2. Scalability (Partial)**
+- Frontend and backend run 2 replicas each behind a Service; replica counts are fixed (no HPA)
+- The node groups have min/max sizes, but no Cluster Autoscaler is installed
+- PostgreSQL uses a PersistentVolumeClaim (10Gi gp3 EBS)
 
-**3. Security in Depth**
-- Network isolation through private subnets
-- Encrypted data in transit and at rest
-- JWT-based authentication and authorization
-- Minimal IAM permissions
+**3. Security Basics**
+- Worker nodes in private subnets
+- Kubernetes Secrets encrypted at rest with KMS (EKS envelope encryption)
+- JWT-based authentication, bcrypt password hashing
+- Dedicated IAM roles for the cluster and node group
+- Not in place: TLS (traffic is plain HTTP), NetworkPolicies, a secrets manager
 
-**4. High Availability**
-- Multi-AZ deployment for fault tolerance
-- Automated health checks and self-healing
-- Rolling updates with zero downtime
+**4. Availability (Partial)**
+- Worker nodes in two availability zones
+- Rolling updates for the frontend and backend Deployments
+- Liveness/readiness probes on PostgreSQL; Kubernetes restarts failed pods
+- PostgreSQL is a single replica with a ReadWriteOnce volume, so it is a single point of failure
 
 **5. Observability**
-- Centralized logging via CloudWatch
-- Prometheus metrics collection (planned)
-- Distributed tracing capabilities (planned)
+- EKS control-plane logs in CloudWatch
+- Prometheus and Grafana (kube-prometheus-stack, installed by Terraform) for cluster and node metrics
+- No application-level metrics yet (the backend does not expose `/metrics`); no tracing
 
 ---
 
@@ -238,7 +233,7 @@ The MIND system follows a three-tier architecture deployed on AWS:
 - MongoDB: Document model unnecessary for this schema
 - Amazon RDS: Higher cost, less control for learning purposes
 
-### Container Orchestration: Kubernetes (EKS 1.31)
+### Container Orchestration: Kubernetes (EKS 1.34)
 
 **Why Kubernetes?**
 - Industry standard for container orchestration
@@ -303,62 +298,53 @@ The MIND system follows a three-tier architecture deployed on AWS:
 ### Application Features
 
 **User Authentication**
-- JWT-based stateless authentication
-- Bcrypt password hashing (cost factor 10)
-- Secure session management
-- Password reset capability (planned)
+- JWT-based stateless authentication (HS256)
+- bcrypt password hashing (`bcrypt.DefaultCost`, i.e. 10)
+- Token stored in the browser's localStorage
+- Demo account seeded on backend startup
 
 **Note Management**
 - Create, read, update, delete (CRUD) operations
-- Rich text support with formatting
-- 5 color themes for visual organization
-- 4 status types (pending, in-progress, completed, archived)
-- Star/favorite notes
-- Full-text search across all notes
-- Timestamp tracking (created, modified)
+- Plain-text note content
+- 5 note colors
+- Status values: note, In Progress, Done, No Status
+- Star/favorite notes and a starred-notes page
+- Search by note title (client-side)
+- Created/updated timestamps
 
 **User Interface**
-- Responsive design (mobile, tablet, desktop)
-- Dark/light theme support
-- Intuitive note organization
-- Real-time updates
-- Drag-and-drop reordering (planned)
+- Dark theme
+- Responsive layout
 
 ### Infrastructure Capabilities
 
-**Scalability**
-- Horizontal Pod Autoscaling (HPA) based on CPU/memory
-- Kubernetes cluster autoscaling (3-6 nodes)
-- Load balancing across multiple pods
-- Database connection pooling
+**Scaling**
+- Fixed replica counts: 2 frontend, 2 backend, 1 PostgreSQL
+- Node group per AZ with min/max sizes (no Cluster Autoscaler, no HPA)
+- Kubernetes Services load-balance across the replicas
 
-**High Availability**
-- Multi-AZ deployment across us-east-1a and us-east-1b
-- Pod anti-affinity rules
-- Rolling updates with zero downtime
-- Automated health checks and restarts
+**Availability**
+- Worker nodes in us-east-1a and us-east-1b
+- Rolling updates for the frontend and backend
+- PostgreSQL uses the `Recreate` strategy and a single EBS volume
 
 **Security**
-- Network policies for pod isolation
-- Encrypted EBS volumes
-- KMS-encrypted Kubernetes secrets
-- Private subnets for workloads
-- Security group restrictions
-- Container image scanning (Trivy)
+- KMS-encrypted Kubernetes Secrets
+- Private subnets for worker nodes
+- Security groups for the cluster and nodes
+- Container image scanning with Trivy (report-only; it does not block the build)
+- Secrets are created in the cluster by hand from a template, not stored in Git
+- Not in place: TLS, NetworkPolicies, encrypted gp3 StorageClass (the option is commented out)
 
 **Observability**
-- CloudWatch Logs integration
-- Kubernetes events logging
-- Application metrics (planned Prometheus)
-- Distributed tracing (planned Jaeger)
-- Custom dashboards (planned Grafana)
+- CloudWatch control-plane logs
+- Prometheus + Grafana with three custom dashboards
+- No application metrics or tracing yet
 
-**Disaster Recovery**
-- Automated database backups
-- Infrastructure state versioning
-- Git-based configuration backup
-- Point-in-time recovery capability
-- Documented recovery procedures
+**Recovery**
+- Terraform state in S3, so the infrastructure can be recreated
+- All Kubernetes configuration is in Git (ArgoCD can resync it)
+- No automated database backups
 
 ---
 
@@ -381,22 +367,24 @@ MIND Project Ecosystem
 │   │   ├── vpc/
 │   │   ├── eks/
 │   │   ├── iam/
-│   │   └── security/
+│   │   ├── security-groups/
+│   │   ├── argocd/        # ArgoCD Helm release
+│   │   └── monitoring/    # kube-prometheus-stack Helm release + dashboards
 │   ├── main.tf
 │   ├── variables.tf
+│   ├── terraform.tfvars.example
 │   └── Jenkinsfile
 │
 ├── 3. mind-jenkins-ci-pipeline (Continuous Integration)
-│   ├── Jenkinsfile        # Build pipeline
-│   └── scripts/           # Helper scripts
+│   └── Jenkinsfile        # Build, scan, push, update manifests
 │
 └── 4. mind-argocd-pipeline (Continuous Deployment)
-    ├── frontend-deployment.yaml
-    ├── backend-deployment.yaml
-    ├── database-statefulset.yaml
-    ├── services.yaml
-    ├── secrets.yaml
-    └── argocd-application.yaml
+    ├── namespace.yaml
+    ├── sc-gp3-csi.yaml
+    ├── postgres-deployment.yaml, postgres-pvc.yaml, postgres-service.yaml
+    ├── backend-deployment.yaml, backend-service.yaml
+    ├── frontend-deployment.yaml, frontend-service.yaml
+    └── postgres-secrets.yaml.example   # template; the real Secret is not in Git
 ```
 
 ### Why Multi-Repository?
@@ -415,117 +403,66 @@ MIND Project Ecosystem
 
 ---
 
-## Stakeholders and Roles
+## Team and Roles
 
-### Project Team Structure
+MIND was built as a **team capstone** for the DEPI DevOps track (Jul–Dec 2025), with the work split across the four repositories.
 
-| Role | Responsibilities | This Project |
-|------|-----------------|--------------|
-| **DevOps Engineer** | Infrastructure, CI/CD, monitoring | Hossam Rashed |
-| **Backend Developer** | Go API, database design | Hossam Rashed |
-| **Frontend Developer** | React UI, user experience | Hossam Rashed |
-| **Cloud Architect** | AWS design, cost optimization | Hossam Rashed |
-| **Security Engineer** | Security review, compliance | Hossam Rashed |
+**My part (Hossam Rashed):** most of the Jenkins CI pipeline and the ArgoCD manifests, and about half of the Terraform, including the ArgoCD and monitoring Helm releases.
 
-*Note: This is a solo project demonstrating full-stack capabilities*
-
-### External Stakeholders
+### External Services
 
 - **AWS**: Cloud infrastructure provider
 - **Docker Hub**: Container registry
-- **GitHub**: Source control and collaboration
+- **GitHub**: Source control
 - **Open Source Community**: Tool and framework providers
 
 ---
 
-## Success Metrics
+## Project Outcomes
 
-### Technical Metrics
+No load tests, uptime measurements or cost reports were produced, so this section lists what was demonstrated rather than performance numbers.
 
-**Performance**
-- Application response time: < 200ms (p95)
-- Database query time: < 50ms (p95)
-- Frontend load time: < 2 seconds
-- API throughput: > 1000 req/sec
+**Demonstrated**
+- `terraform apply` creates the VPC, EKS cluster, node groups, ArgoCD and monitoring stack; `terraform destroy` removes them
+- A push to the MIND repo triggers Jenkins, which builds both images, scans them, pushes them to Docker Hub and commits the new tags to the manifests repo
+- ArgoCD syncs the new tags to the cluster and the app is reachable through the frontend load balancer
+- Grafana dashboards show cluster and node metrics
 
-**Reliability**
-- System uptime: 99.9% target
-- Mean time to recovery (MTTR): < 15 minutes
-- Deployment success rate: > 95%
-- Zero-downtime deployments: 100%
-
-**Scalability**
-- Auto-scale from 2 to 6 nodes under load
-- Handle 10,000 concurrent users
-- Support 1 million+ notes
-- Database connection pool efficiency > 85%
-
-### Operational Metrics
-
-**Deployment Velocity**
-- Infrastructure provisioning: < 20 minutes
-- Application deployment: < 10 minutes
-- Hotfix deployment: < 5 minutes
-- Full environment recreation: < 30 minutes
-
-**Cost Efficiency**
-- Monthly AWS cost: < $200 (dev environment)
-- Cost per user: < $0.01/month
-- Infrastructure utilization: > 70%
-- Reserved instance coverage: > 50% (production)
-
-### Quality Metrics
-
-**Code Quality**
-- Test coverage: > 80%
-- Code review approval: 100%
-- Security scan pass rate: 100%
-- Documentation completeness: > 90%
+**Not measured**
+- Response times, throughput and concurrent users
+- Uptime / MTTR
+- Test coverage (there is no automated test suite)
 
 ---
 
 ## Future Roadmap
 
-### Phase 1: Current State (Completed)
-✅ Full-stack application implementation  
-✅ Kubernetes deployment  
-✅ CI/CD automation  
-✅ Basic monitoring and logging  
+### Done
+✅ Full-stack application (auth, notes CRUD, starring, search)  
+✅ Terraform for VPC, IAM, security groups, EKS, EBS CSI driver  
+✅ Jenkins CI pipeline with Trivy scan (report-only)  
+✅ ArgoCD GitOps delivery  
+✅ Prometheus and Grafana via kube-prometheus-stack  
 
-### Phase 2: Enhanced Features (Q1 2025)
-🔄 User registration and email verification  
-🔄 Note sharing and collaboration  
-🔄 Rich text editor with markdown support  
-🔄 File attachments and image uploads  
-🔄 Tags and categories  
-🔄 Advanced search and filters  
+### Not Done Yet (production gaps)
+📋 TLS and an Ingress controller instead of one Classic ELB per Service  
+📋 HPA for the frontend/backend and a Cluster Autoscaler  
+📋 Database HA and automated backups (or a managed database such as RDS)  
+📋 Liveness/readiness probes for the frontend and backend  
+📋 Application metrics (`/metrics`), alerting rules and tracing  
+📋 Secrets from AWS Secrets Manager (External Secrets) or Sealed Secrets  
+📋 Trivy as a blocking gate; automated tests in CI  
 
-### Phase 3: Observability (Q2 2025)
-📋 Prometheus metrics collection  
-📋 Grafana dashboards  
-📋 Distributed tracing with Jaeger  
-📋 Custom alerting rules  
-📋 SLO/SLI definitions  
-
-### Phase 4: Advanced Features (Q3 2025)
-📋 Multi-tenancy support  
-📋 API rate limiting  
-📋 Caching layer (Redis)  
-📋 WebSocket real-time updates  
-📋 Mobile application (React Native)  
-
-### Phase 5: Enterprise Features (Q4 2025)
-📋 SSO integration (SAML/OAuth)  
-📋 Audit logging  
-📋 Backup automation  
-📋 Disaster recovery testing  
-📋 Multi-region deployment  
+### App Ideas
+📋 Tags and categories, sorting, export  
+📋 Rich text editor and attachments  
+📋 Note sharing  
 
 ---
 
 ## Conclusion
 
-The MIND project represents a comprehensive, production-ready implementation of modern cloud-native development practices. By combining infrastructure as code, containerization, orchestration, and automation, it demonstrates the complete DevOps lifecycle from code commit to production deployment.
+MIND is a small but complete example of the DevOps lifecycle, from code commit to a running deployment on EKS, built by a team as a learning capstone. It is not production-ready; the gaps are listed in the roadmap above.
 
 This documentation suite provides detailed insights into every aspect of the system, enabling stakeholders to understand, operate, and extend the platform effectively.
 

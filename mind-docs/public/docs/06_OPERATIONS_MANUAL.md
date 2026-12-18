@@ -1,8 +1,10 @@
 # MIND Operations Manual
 
-**Document Version:** 1.0  
-**Last Updated:** December 2025  
-**Target Audience:** Operations Team, Site Reliability Engineers
+**Document Version:** 1.1  
+**Last Updated:** December 2026  
+**Target Audience:** Anyone operating the MIND capstone deployment
+
+> **Scope note:** MIND is a DEPI DevOps team capstone, not a production service. This manual mixes commands that work against the deployed stack with procedures that were **not** set up (backups, custom alerts, HPA). Each of those sections says so explicitly.
 
 ---
 
@@ -56,13 +58,13 @@ echo "5. Recent Events (Last 1 hour):"
 kubectl get events -n notes-app --sort-by='.lastTimestamp' | head -20
 echo
 
-# 6. Test Application Endpoint
+# 6. Test Application Endpoint (frontend Nginx proxies /api to the backend)
 echo "6. Application Health:"
 FRONTEND_URL=$(kubectl get svc frontend-service -n notes-app -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
-curl -s http://${FRONTEND_URL}/health && echo " ✅ Frontend Healthy" || echo " ❌ Frontend Unhealthy"
+curl -sf http://${FRONTEND_URL}/api/health && echo " ✅ Frontend + backend reachable" || echo " ❌ Health check failed"
 echo
 
-# 7. Check Resource Usage
+# 7. Check Resource Usage (requires metrics-server, which is not installed by default on EKS)
 echo "7. Resource Usage:"
 kubectl top nodes
 kubectl top pods -n notes-app
@@ -85,7 +87,7 @@ crontab -e
 0 9 * * * /path/to/daily-health-check.sh > /var/log/mind-health-check.log 2>&1
 ```
 
-### Key Metrics to Review Daily
+### Key Metrics to Review
 
 | Metric | Threshold | Action if Exceeded |
 |--------|-----------|-------------------|
@@ -93,8 +95,8 @@ crontab -e
 | Node CPU Usage | > 80% | Consider scaling |
 | Node Memory Usage | > 85% | Consider scaling |
 | Disk Usage | > 80% | Clean up or expand |
-| Failed Requests | > 1% | Check error logs |
-| Response Time | > 500ms (p95) | Performance tuning |
+
+These are suggested thresholds, not configured alerts. Request error rates and latency cannot be tracked yet because the backend does not expose application metrics.
 
 ---
 
@@ -103,12 +105,15 @@ crontab -e
 ### CloudWatch Logs
 
 **View EKS Control Plane Logs:**
+
+All control-plane log types (api, audit, authenticator, controllerManager, scheduler) go to one log group, split into log streams:
 ```bash
-# API Server logs
+# All control-plane logs
 aws logs tail /aws/eks/my-eks-project-dev-cluster/cluster --follow
 
-# Audit logs
-aws logs tail /aws/eks/my-eks-project-dev-cluster/cluster/audit --follow
+# Audit logs only
+aws logs tail /aws/eks/my-eks-project-dev-cluster/cluster --follow \
+    --log-stream-name-prefix kube-apiserver-audit
 ```
 
 **View Application Logs:**
@@ -120,30 +125,24 @@ kubectl logs -f deployment/backend -n notes-app
 kubectl logs -f deployment/frontend -n notes-app
 
 # Database logs
-kubectl logs -f statefulset/postgres -n notes-app
+kubectl logs -f deployment/postgres -n notes-app
 
 # All logs from a specific pod
 kubectl logs <POD_NAME> -n notes-app --tail=100
 ```
 
-### Prometheus Metrics (if installed)
+### Prometheus Metrics
 
-**Install Prometheus:**
-```bash
-helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
-helm install prometheus prometheus-community/kube-prometheus-stack \
-    --namespace monitoring \
-    --create-namespace
-```
+Prometheus, Grafana, Alertmanager, node-exporter and kube-state-metrics are installed by Terraform (`modules/monitoring` in mind-infra-pipeline) as the Helm release `kube-prometheus-stack` in the `monitoring` namespace.
 
 **Access Prometheus:**
 ```bash
-# Port forward to access UI
-kubectl port-forward -n monitoring svc/prometheus-kube-prometheus-prometheus 9090:9090
+# Port forward to access UI (the Service is ClusterIP)
+kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090:9090
 # Open: http://localhost:9090
 ```
 
-**Key Queries:**
+**Useful Queries:**
 
 ```promql
 # Pod CPU usage
@@ -152,235 +151,128 @@ sum(rate(container_cpu_usage_seconds_total{namespace="notes-app"}[5m])) by (pod)
 # Pod memory usage
 sum(container_memory_working_set_bytes{namespace="notes-app"}) by (pod)
 
-# HTTP request rate
-rate(http_requests_total{namespace="notes-app"}[5m])
-
-# Error rate
-rate(http_requests_total{namespace="notes-app",status=~"5.."}[5m])
+# Container restarts
+sum(kube_pod_container_status_restarts_total{namespace="notes-app"}) by (pod)
 ```
+
+HTTP request rate and error rate queries are not possible yet: the backend has no `/metrics` endpoint, so the ServiceMonitor for it finds nothing to scrape.
 
 ### Grafana Dashboards
 
-**Install Grafana (included with Prometheus stack):**
-```bash
-# Get Grafana password
-kubectl get secret -n monitoring prometheus-grafana -o jsonpath="{.data.admin-password}" | base64 --decode
+Grafana is exposed through a `LoadBalancer` Service. The admin password is the `grafana_admin_password` Terraform variable (it is not hardcoded anywhere).
 
-# Port forward
-kubectl port-forward -n monitoring svc/prometheus-grafana 3000:80
+```bash
+# Grafana URL
+kubectl get svc kube-prometheus-stack-grafana -n monitoring \
+    -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
+
+# Or port forward
+kubectl port-forward -n monitoring svc/kube-prometheus-stack-grafana 3000:80
 # Open: http://localhost:3000
 # Username: admin
-# Password: (from command above)
+# Password: the value you set for grafana_admin_password
 ```
 
-**Recommended Dashboards:**
-- Kubernetes Cluster Monitoring (ID: 7249)
-- Kubernetes Deployment Monitoring (ID: 8588)
-- PostgreSQL Database Monitoring (ID: 9628)
+**Dashboards:**
+- The default kube-prometheus-stack dashboards (cluster, nodes, pods, workloads)
+- Three custom dashboards shipped by Terraform: `mind-app`, `mind-notes`, `mind-auth`. Panels that rely on application metrics stay empty until the backend exposes them.
+- A PostgreSQL dashboard would need a postgres-exporter, which is not deployed.
 
-### Setting Up Alerts
+### Alerts
 
-**Example AlertManager Configuration:**
+kube-prometheus-stack's **default** alert rules are enabled (node, Kubernetes, kube-state-metrics, etc.). No custom rules for the app exist, and Alertmanager has no notification receivers configured, so alerts are only visible in the Prometheus/Alertmanager UIs.
+
+**Example custom rule (not deployed).** With kube-prometheus-stack, rules are added as `PrometheusRule` objects labeled with the Helm release:
 ```yaml
-# prometheus-alerts.yaml
-apiVersion: v1
-kind: ConfigMap
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
 metadata:
-  name: prometheus-alerts
+  name: mind-alerts
   namespace: monitoring
-data:
-  alerts.yml: |
-    groups:
-    - name: mind-alerts
-      interval: 30s
-      rules:
-      # High pod restart rate
-      - alert: HighPodRestarts
-        expr: rate(kube_pod_container_status_restarts_total{namespace="notes-app"}[15m]) > 0
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Pod {{ $labels.pod }} is restarting frequently"
-          description: "Pod has restarted {{ $value }} times in the last 15 minutes"
-      
-      # High CPU usage
-      - alert: HighCPUUsage
-        expr: sum(rate(container_cpu_usage_seconds_total{namespace="notes-app"}[5m])) by (pod) > 0.8
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: "High CPU usage on {{ $labels.pod }}"
-          description: "CPU usage is above 80%"
-      
-      # High memory usage
-      - alert: HighMemoryUsage
-        expr: sum(container_memory_working_set_bytes{namespace="notes-app"}) by (pod) / sum(container_spec_memory_limit_bytes{namespace="notes-app"}) by (pod) > 0.85
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: "High memory usage on {{ $labels.pod }}"
-          description: "Memory usage is above 85%"
-      
-      # Application down
-      - alert: ApplicationDown
-        expr: up{job="notes-app"} == 0
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Application is down"
-          description: "The application has been down for more than 5 minutes"
-```
-
-**Apply alerts:**
-```bash
-kubectl apply -f prometheus-alerts.yaml
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+  - name: mind-alerts
+    rules:
+    - alert: HighPodRestarts
+      expr: increase(kube_pod_container_status_restarts_total{namespace="notes-app"}[15m]) > 3
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Pod {{ $labels.pod }} is restarting frequently"
+    - alert: NotesAppPodNotReady
+      expr: kube_pod_status_ready{namespace="notes-app", condition="true"} == 0
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: "Pod {{ $labels.pod }} has not been ready for 5 minutes"
 ```
 
 ---
 
 ## Backup and Recovery
 
-### Database Backup Strategy
+> **Current state:** there are **no automated database backups**. PostgreSQL is a single replica on one EBS volume. The StorageClass uses `reclaimPolicy: Delete`, so deleting the PVC (or running `terraform destroy`) deletes the data.
 
-**Automated Daily Backups:**
-```yaml
-# postgres-backup-cronjob.yaml
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  name: postgres-backup
-  namespace: notes-app
-spec:
-  schedule: "0 2 * * *"  # 2 AM daily
-  jobTemplate:
-    spec:
-      template:
-        spec:
-          containers:
-          - name: backup
-            image: postgres:15-alpine
-            command:
-            - /bin/sh
-            - -c
-            - |
-              BACKUP_FILE="/backup/notesdb-$(date +%Y%m%d-%H%M%S).sql"
-              pg_dump -h postgres-service -U ${POSTGRES_USER} ${POSTGRES_DB} > ${BACKUP_FILE}
-              
-              # Upload to S3
-              aws s3 cp ${BACKUP_FILE} s3://mind-backups/database/
-              
-              # Keep only last 7 days locally
-              find /backup -name "*.sql" -mtime +7 -delete
-              
-              echo "Backup completed: ${BACKUP_FILE}"
-            env:
-            - name: POSTGRES_USER
-              valueFrom:
-                secretKeyRef:
-                  name: postgres-secret
-                  key: POSTGRES_USER
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: postgres-secret
-                  key: POSTGRES_PASSWORD
-            - name: POSTGRES_DB
-              valueFrom:
-                secretKeyRef:
-                  name: postgres-secret
-                  key: POSTGRES_DB
-            volumeMounts:
-            - name: backup-volume
-              mountPath: /backup
-          volumes:
-          - name: backup-volume
-            emptyDir: {}
-          restartPolicy: OnFailure
-```
+### Manual Backup
 
-**Manual Backup:**
 ```bash
-# Backup database
-kubectl exec -n notes-app postgres-0 -- pg_dump -U notesapp notesdb > backup-$(date +%Y%m%d).sql
+# Dump the database (user/db from the postgres-secrets Secret: postgres / notes_app)
+kubectl exec -n notes-app deploy/postgres -- pg_dump -U postgres notes_app > backup-$(date +%Y%m%d).sql
 
-# Compress backup
+# Compress
 gzip backup-$(date +%Y%m%d).sql
-
-# Upload to S3
-aws s3 cp backup-$(date +%Y%m%d).sql.gz s3://mind-backups/database/manual/
 ```
 
 ### Database Recovery
 
-**Restore from Backup:**
 ```bash
-# 1. Download backup from S3
-aws s3 cp s3://mind-backups/database/notesdb-20251201.sql.gz ./
-
-# 2. Decompress
-gunzip notesdb-20251201.sql.gz
-
-# 3. Scale down application
+# 1. Scale down the backend so nothing writes during the restore
 kubectl scale deployment backend --replicas=0 -n notes-app
-kubectl scale deployment frontend --replicas=0 -n notes-app
 
-# 4. Drop and recreate database
-kubectl exec -n notes-app postgres-0 -- psql -U notesapp -c "DROP DATABASE notesdb;"
-kubectl exec -n notes-app postgres-0 -- psql -U notesapp -c "CREATE DATABASE notesdb;"
+# 2. Drop and recreate the database
+kubectl exec -n notes-app deploy/postgres -- psql -U postgres -c "DROP DATABASE notes_app;"
+kubectl exec -n notes-app deploy/postgres -- psql -U postgres -c "CREATE DATABASE notes_app;"
 
-# 5. Restore backup
-kubectl exec -i -n notes-app postgres-0 -- psql -U notesapp notesdb < notesdb-20251201.sql
+# 3. Restore
+gunzip -c backup-YYYYMMDD.sql.gz | kubectl exec -i -n notes-app deploy/postgres -- psql -U postgres notes_app
 
-# 6. Scale up application
+# 4. Scale the backend back up
 kubectl scale deployment backend --replicas=2 -n notes-app
-kubectl scale deployment frontend --replicas=2 -n notes-app
-
-# 7. Verify
 kubectl get pods -n notes-app
 ```
 
-### Kubernetes Configuration Backup
+Note: ArgoCD will scale the backend back to 2 replicas on its own if self-heal is enabled; pause auto-sync during a restore.
 
-```bash
-# Backup all Kubernetes resources
-kubectl get all --all-namespaces -o yaml > k8s-backup-$(date +%Y%m%d).yaml
+### Suggested Automated Backups (not implemented)
 
-# Backup specific namespace
-kubectl get all -n notes-app -o yaml > notes-app-backup-$(date +%Y%m%d).yaml
+A production setup would add one of:
+- A `CronJob` running `pg_dump` and uploading to S3 (with IRSA for S3 access)
+- EBS snapshots of the PostgreSQL volume (e.g. Velero or AWS Backup)
+- Moving the database to Amazon RDS with automated backups and Multi-AZ
 
-# Backup secrets
-kubectl get secrets -n notes-app -o yaml > secrets-backup-$(date +%Y%m%d).yaml
+### Kubernetes Configuration
 
-# Encrypt and store
-tar -czf k8s-backup-$(date +%Y%m%d).tar.gz *.yaml
-gpg --symmetric --cipher-algo AES256 k8s-backup-$(date +%Y%m%d).tar.gz
-aws s3 cp k8s-backup-$(date +%Y%m%d).tar.gz.gpg s3://mind-backups/kubernetes/
-```
+All application manifests are in Git (mind-argocd-pipeline) and the infrastructure is in Terraform, so the cluster configuration can be recreated from the repositories. The one exception is the `postgres-secrets` Secret, which is created by hand from `postgres-secrets.yaml.example` and has to be recreated the same way.
 
-### Disaster Recovery Plan
+### Disaster Recovery
 
-**Recovery Time Objective (RTO):** 4 hours  
-**Recovery Point Objective (RPO):** 24 hours
-
-**DR Procedure:**
-1. Provision new infrastructure (Terraform) - 20 minutes
-2. Restore Kubernetes configuration - 10 minutes
-3. Restore database from backup - 30 minutes
-4. Deploy application - 10 minutes
-5. Verify and test - 30 minutes
-6. DNS update and cutover - 10 minutes
-
-**Total:** ~2 hours (well within RTO)
+No RTO/RPO targets were defined or tested. Recreating the environment means:
+1. `terraform apply` in mind-infra-pipeline (cluster, ArgoCD, monitoring)
+2. Create the `postgres-secrets` Secret
+3. Create the ArgoCD application (it syncs the manifests)
+4. Restore the database from a manual dump, if you have one
 
 ---
 
 ## Scaling Operations
 
-### Horizontal Pod Autoscaling (HPA)
+### Horizontal Pod Autoscaling (not deployed)
+
+The app currently runs with fixed replica counts. The manifests below are an example of how HPA could be added; they are not in the repositories. HPA needs metrics-server, which is not installed on the cluster.
 
 **Enable metrics server:**
 ```bash
@@ -450,24 +342,21 @@ kubectl apply -f frontend-hpa.yaml
 kubectl get hpa -n notes-app -w
 ```
 
-### Cluster Autoscaling
+### Node Group Sizing
 
-**Update node group:**
+There is no Cluster Autoscaler: node counts only change when you change them. Terraform creates one managed node group per private subnet (AZ) and divides the sizes between them (`ceil(size / number_of_AZs)` each).
+
 ```bash
-# Via Terraform
-# In variables.tf, update:
-min_node_count = 3
-max_node_count = 10
+# In terraform.tfvars, update:
+node_group_min_size     = 3
+node_group_desired_size = 3
+node_group_max_size     = 10
 
 # Apply
 terraform apply
-
-# Or via AWS CLI
-aws eks update-nodegroup-config \
-    --cluster-name my-eks-project-dev-cluster \
-    --nodegroup-name my-eks-project-dev-cluster-node-group \
-    --scaling-config minSize=3,maxSize=10,desiredSize=3
 ```
+
+Changing the node groups with the AWS CLI also works, but Terraform will undo it on the next apply.
 
 ### Manual Scaling
 
@@ -483,20 +372,17 @@ kubectl scale deployment frontend --replicas=5 -n notes-app
 kubectl get pods -n notes-app
 ```
 
-**Scale nodes:**
-```bash
-# Update desired capacity
-aws eks update-nodegroup-config \
-    --cluster-name my-eks-project-dev-cluster \
-    --nodegroup-name my-eks-project-dev-cluster-node-group \
-    --scaling-config desiredSize=6
-```
+**Scale nodes:** change `node_group_desired_size` in `terraform.tfvars` and run `terraform apply` (see above).
+
+Note: if ArgoCD auto-sync with self-heal is enabled, `kubectl scale` on the app Deployments is reverted to the replica counts in Git. Change the manifests in mind-argocd-pipeline instead.
 
 ---
 
 ## Incident Response
 
-### Incident Severity Levels
+### Incident Severity Levels (suggested)
+
+This is a suggested process for a real service; no on-call rotation or SLAs existed for the capstone.
 
 | Level | Description | Response Time | Example |
 |-------|-------------|---------------|---------|
@@ -518,9 +404,8 @@ kubectl rollout history deployment/frontend -n notes-app
 ```
 
 **Step 2: Communicate (2 minutes)**
-- Create incident ticket
-- Notify stakeholders
-- Update status page
+- Create an incident ticket / issue
+- Notify the team
 
 **Step 3: Mitigate (varies)**
 ```bash
@@ -564,18 +449,14 @@ kubectl top pods -n notes-app
 
 ```bash
 # 1. Check current version
-kubectl version --short
+kubectl version
 
-# 2. Upgrade control plane (via Terraform or AWS Console)
-terraform apply -var="cluster_version=1.32"
+# 2. Bump cluster_version in terraform.tfvars (one minor version at a time, e.g. 1.34 -> 1.35)
+#    The node groups use the same variable, so Terraform upgrades the control plane and then the nodes
+terraform plan
+terraform apply
 
-# 3. Upgrade node groups
-aws eks update-nodegroup-version \
-    --cluster-name my-eks-project-dev-cluster \
-    --nodegroup-name my-eks-project-dev-cluster-node-group \
-    --kubernetes-version 1.32
-
-# 4. Verify upgrade
+# 3. Verify upgrade
 kubectl get nodes
 ```
 
@@ -600,48 +481,35 @@ kubectl get pods -n notes-app -w
 
 ### Certificate Renewal
 
-```bash
-# Check certificate expiration
-kubectl get secret -n notes-app tls-cert -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -text -noout | grep "Not After"
-
-# Renew certificate (example with Let's Encrypt)
-cert-manager renew tls-cert -n notes-app
-```
+Not applicable: the app is served over plain HTTP through Classic ELBs. There is no TLS, Ingress or cert-manager. Adding them (for example AWS Load Balancer Controller + ACM certificates, or ingress-nginx + cert-manager) is on the roadmap.
 
 ---
 
 ## Performance Tuning
 
-### Database Optimization
+### Database Optimization (suggestions)
 
-**PostgreSQL Configuration:**
 ```sql
--- Check slow queries
-SELECT * FROM pg_stat_statements 
-ORDER BY mean_exec_time DESC 
-LIMIT 10;
-
--- Add missing indexes
+-- Add an index for the per-user notes listing
 CREATE INDEX idx_notes_user_created ON notes(user_id, created_at DESC);
 
 -- Vacuum and analyze
 VACUUM ANALYZE;
-
--- Update statistics
-ANALYZE notes;
 ```
+
+`pg_stat_statements` is not enabled in the stock `postgres:15-alpine` image configuration used here; enable it (`shared_preload_libraries`) before relying on it for slow-query analysis.
 
 ### Backend Optimization
 
-**Increase resource limits:**
+**Current backend resources** (from `backend-deployment.yaml`): requests `100m` CPU / `128Mi`, limits `200m` CPU / `256Mi`. Raise them in the manifest if the backend is CPU-throttled or OOM-killed:
 ```yaml
 resources:
   requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
     cpu: 500m
     memory: 512Mi
-  limits:
-    cpu: 2000m
-    memory: 2Gi
 ```
 
 ### Frontend Optimization
@@ -692,14 +560,13 @@ kubectl top pods -n notes-app
 **Solutions:**
 - Increase memory limits
 - Check for memory leaks
-- Enable HPA
+- Add an HPA (needs metrics-server; see Scaling Operations)
 
 ### Issue: Slow Response Times
 
 **Diagnosis:**
-```bash
-# Check database queries
-kubectl exec -n notes-app postgres-0 -- psql -U notesapp -d notesdb -c "SELECT * FROM pg_stat_activity;"
+# Check active database queries
+kubectl exec -n notes-app deploy/postgres -- psql -U postgres -d notes_app -c "SELECT * FROM pg_stat_activity;"
 ```
 
 **Solutions:**

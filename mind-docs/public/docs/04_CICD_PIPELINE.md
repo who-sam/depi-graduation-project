@@ -1,7 +1,7 @@
 # MIND CI/CD Pipeline Documentation
 
-**Document Version:** 1.0  
-**Last Updated:** December 2025  
+**Document Version:** 1.1  
+**Last Updated:** December 2026  
 **Repositories:**  
 - [mind-jenkins-ci-pipeline](https://github.com/who-sam/mind-jenkins-ci-pipeline)
 - [mind-argocd-pipeline](https://github.com/who-sam/mind-argocd-pipeline)
@@ -40,8 +40,8 @@
 │  2. Checkout Source Code                                         │
 │  3. Build Docker Images                                          │
 │     ├─ Frontend (React → Nginx)                                  │
-│     └─ Backend (Go → Alpine)                                     │
-│  4. Security Scan (Trivy)                                        │
+│     └─ Backend (Go → Alpine)        (both built in parallel)     │
+│  4. Security Scan (Trivy, report-only, never fails the build)    │
 │  5. Push to Docker Hub                                           │
 │     ├─ whosam1/notes-app-frontend:latest                         │
 │     ├─ whosam1/notes-app-frontend:<git-sha>                      │
@@ -58,30 +58,31 @@
 │  1. Detect Manifest Changes                                      │
 │  2. Sync with EKS Cluster                                        │
 │  3. Apply Kubernetes Resources                                   │
-│     ├─ Namespace                                                 │
-│     ├─ Secrets                                                   │
-│     ├─ PersistentVolumeClaims                                    │
-│     ├─ StatefulSets (Database)                                   │
-│     ├─ Deployments (Frontend, Backend)                           │
-│     └─ Services (LoadBalancer)                                   │
-│  4. Health Checks                                                │
+│     ├─ Namespace, gp3 StorageClass                               │
+│     ├─ PersistentVolumeClaim (PostgreSQL)                        │
+│     ├─ Deployments (PostgreSQL x1, Frontend x2, Backend x2)      │
+│     └─ Services (frontend/backend LoadBalancer, DB ClusterIP)    │
+│  4. Pods become Ready                                            │
 │  5. Application Running ✅                                       │
+│                                                                  │
+│  The postgres-secrets Secret is created by hand (not in Git).    │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
 ### Pipeline Stages Summary
 
-| Stage | Tool | Duration | Trigger |
-|-------|------|----------|---------|
-| **Source Control** | GitHub | Instant | Git push |
-| **Build & Test** | Jenkins | 3-5 min | Webhook |
-| **Security Scan** | Trivy | 1-2 min | Post-build |
-| **Image Push** | Docker Hub | 1 min | Scan pass |
-| **Manifest Update** | Jenkins | 30 sec | Push success |
-| **Deployment** | ArgoCD | 2-3 min | Manifest change |
-| **Verification** | Kubernetes | 1 min | Deploy complete |
+| Stage | Tool | Trigger |
+|-------|------|---------|
+| **Source Control** | GitHub | Git push to MIND |
+| **Build** | Jenkins (Docker) | `githubPush()` webhook |
+| **Security Scan** | Trivy | After build (report-only) |
+| **Image Push** | Docker Hub | After scan (runs even if vulnerabilities are found) |
+| **Manifest Update** | Jenkins | After push |
+| **Deployment** | ArgoCD | Manifest change in Git |
 
-**Total Pipeline Time:** 8-12 minutes (code to production)
+Stage durations were not measured systematically, so none are listed here. Jenkins shows per-stage timings for each build.
+
+There are no automated tests in the pipeline.
 
 ---
 
@@ -98,135 +99,231 @@
 
 **Required Credentials:**
 ```
-ID                      Type            Description
-dockerhub-credentials   Username/Pass   Docker Hub authentication
-github-token            Secret Text     GitHub API token
+ID                      Type                   Description
+dockerhub-credentials   Username/Password      Docker Hub login
+github-token            Username/Password      GitHub user + personal access token
+                                               (checkout and push to the manifests repo)
 ```
 
 ### Jenkinsfile (mind-jenkins-ci-pipeline)
+
+This is the Jenkinsfile as committed in the repository:
 
 ```groovy
 pipeline {
     agent any
     
+    triggers {
+
+      githubPush()
+
+    }
+
     environment {
-        DOCKER_HUB_REPO_FRONTEND = 'whosam1/notes-app-frontend'
-        DOCKER_HUB_REPO_BACKEND = 'whosam1/notes-app-backend'
-        DOCKER_HUB_CREDENTIALS = credentials('dockerhub-credentials')
+        DOCKERHUB_CREDENTIALS = credentials('dockerhub-credentials')
+        FRONTEND_IMAGE = 'whosam1/notes-app-frontend'
+        BACKEND_IMAGE = 'whosam1/notes-app-backend'
         GITHUB_TOKEN = credentials('github-token')
-        SOURCE_REPO = 'https://github.com/who-sam/MIND.git'
-        MANIFEST_REPO = 'https://github.com/who-sam/mind-argocd-pipeline.git'
-        GIT_SHORT_SHA = sh(returnStdout: true, script: 'git rev-parse --short HEAD').trim()
+        IMAGE_TAG = "${env.GIT_COMMIT.take(7)}"
+        BUILD_DATE = new Date().format('yyyyMMdd-HHmmss')
     }
     
     stages {
-        stage('Checkout Source Code') {
+        stage('Checkout Notes App Code') {
             steps {
-                echo '📥 Checking out source code...'
-                git branch: 'main', url: "${SOURCE_REPO}"
+                git branch: 'main', url: 'https://github.com/who-sam/MIND.git'
             }
         }
-        
-        stage('Build Frontend Image') {
+
+        stage('Checkout Manifests Repo') {
             steps {
-                echo '🏗️ Building frontend Docker image...'
-                dir('frontend') {
-                    sh """
-                        docker build -t ${DOCKER_HUB_REPO_FRONTEND}:${GIT_SHORT_SHA} .
-                        docker tag ${DOCKER_HUB_REPO_FRONTEND}:${GIT_SHORT_SHA} ${DOCKER_HUB_REPO_FRONTEND}:latest
-                    """
+                dir('manifests-repo') {
+                    git branch: 'main', 
+                        credentialsId: 'github-token',
+                        url: 'https://github.com/who-sam/mind-argocd-pipeline.git'
                 }
             }
         }
-        
-        stage('Build Backend Image') {
-            steps {
-                echo '🏗️ Building backend Docker image...'
-                dir('backend') {
-                    sh """
-                        docker build -t ${DOCKER_HUB_REPO_BACKEND}:${GIT_SHORT_SHA} .
-                        docker tag ${DOCKER_HUB_REPO_BACKEND}:${GIT_SHORT_SHA} ${DOCKER_HUB_REPO_BACKEND}:latest
-                    """
+
+        stage('Build Docker Images') {
+            parallel {
+                stage('Build Frontend') {
+                    steps {
+                        script {
+                            sh """
+                            docker build \
+                                -t ${FRONTEND_IMAGE}:${IMAGE_TAG} \
+                                -t ${FRONTEND_IMAGE}:latest \
+                                --build-arg BUILD_DATE=${BUILD_DATE} \
+                                -f frontend/Dockerfile ./frontend
+                            """
+                        }
+                    }
+                }
+                stage('Build Backend') {
+                    steps {
+                        script {
+                            sh """
+                            docker build \
+                                -t ${BACKEND_IMAGE}:${IMAGE_TAG} \
+                                -t ${BACKEND_IMAGE}:latest \
+                                --build-arg BUILD_DATE=${BUILD_DATE} \
+                                -f backend/Dockerfile ./backend
+                            """
+                        }
+                    }
                 }
             }
         }
-        
+
         stage('Security Scan') {
-            steps {
-                echo '🔒 Scanning images for vulnerabilities...'
-                sh """
-                    # Install Trivy if not already installed
-                    if ! command -v trivy &> /dev/null; then
-                        curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
-                    fi
-                    
-                    # Scan frontend
-                    trivy image --severity HIGH,CRITICAL --exit-code 0 ${DOCKER_HUB_REPO_FRONTEND}:${GIT_SHORT_SHA}
-                    
-                    # Scan backend
-                    trivy image --severity HIGH,CRITICAL --exit-code 0 ${DOCKER_HUB_REPO_BACKEND}:${GIT_SHORT_SHA}
-                """
+            parallel {
+                stage('Scan Frontend Image') {
+                    steps {
+                        script {
+                            sh """
+                            echo "Running Trivy scan on frontend image..."
+                            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                                aquasec/trivy:latest image --severity HIGH,CRITICAL \
+                                ${FRONTEND_IMAGE}:${IMAGE_TAG} || true
+                            """
+                        }
+                    }
+                }
+                stage('Scan Backend Image') {
+                    steps {
+                        script {
+                            sh """
+                            echo "Running Trivy scan on backend image..."
+                            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                                aquasec/trivy:latest image --severity HIGH,CRITICAL \
+                                ${BACKEND_IMAGE}:${IMAGE_TAG} || true
+                            """
+                        }
+                    }
+                }
             }
         }
-        
-        stage('Push Images to Docker Hub') {
+
+        stage('Push to Docker Hub') {
             steps {
-                echo '📤 Pushing images to Docker Hub...'
-                sh """
-                    echo ${DOCKER_HUB_CREDENTIALS_PSW} | docker login -u ${DOCKER_HUB_CREDENTIALS_USR} --password-stdin
+                script {
+                    sh """
+                    echo \$DOCKERHUB_CREDENTIALS_PSW | docker login -u \$DOCKERHUB_CREDENTIALS_USR --password-stdin
                     
-                    # Push frontend
-                    docker push ${DOCKER_HUB_REPO_FRONTEND}:${GIT_SHORT_SHA}
-                    docker push ${DOCKER_HUB_REPO_FRONTEND}:latest
+                    # Push frontend images
+                    docker push ${FRONTEND_IMAGE}:${IMAGE_TAG}
+                    docker push ${FRONTEND_IMAGE}:latest
                     
-                    # Push backend
-                    docker push ${DOCKER_HUB_REPO_BACKEND}:${GIT_SHORT_SHA}
-                    docker push ${DOCKER_HUB_REPO_BACKEND}:latest
+                    # Push backend images
+                    docker push ${BACKEND_IMAGE}:${IMAGE_TAG}
+                    docker push ${BACKEND_IMAGE}:latest
                     
                     docker logout
-                """
+                    """
+                }
             }
         }
-        
-        stage('Update Kubernetes Manifests') {
+
+        stage('Update K8s Manifests') {
             steps {
-                echo '📝 Updating Kubernetes manifests...'
-                sh """
-                    # Clone manifest repository
-                    rm -rf manifest-repo
-                    git clone https://${GITHUB_TOKEN}@github.com/who-sam/mind-argocd-pipeline.git manifest-repo
-                    cd manifest-repo
-                    
-                    # Update frontend deployment
-                    sed -i "s|image: ${DOCKER_HUB_REPO_FRONTEND}:.*|image: ${DOCKER_HUB_REPO_FRONTEND}:${GIT_SHORT_SHA}|g" frontend-deployment.yaml
-                    
-                    # Update backend deployment
-                    sed -i "s|image: ${DOCKER_HUB_REPO_BACKEND}:.*|image: ${DOCKER_HUB_REPO_BACKEND}:${GIT_SHORT_SHA}|g" backend-deployment.yaml
-                    
-                    # Commit and push
-                    git config user.name "Jenkins CI"
-                    git config user.email "jenkins@mind-project.com"
-                    git add frontend-deployment.yaml backend-deployment.yaml
-                    git commit -m "Update image tags to ${GIT_SHORT_SHA}"
-                    git push origin main
-                """
+                script {
+                    dir('manifests-repo') {
+                        sh """
+                        # Update frontend deployment with new image
+                        sed -i 's|image: whosam1/notes-app-frontend:.*|image: ${FRONTEND_IMAGE}:${IMAGE_TAG}|' frontend-deployment.yaml
+
+                        # Update backend deployment with new image
+                        sed -i 's|image: whosam1/notes-app-backend:.*|image: ${BACKEND_IMAGE}:${IMAGE_TAG}|' backend-deployment.yaml
+                        
+                        # Verify the changes
+                        echo "=== Updated Frontend Deployment ==="
+                        grep "image:" frontend-deployment.yaml
+                        echo "=== Updated Backend Deployment ==="
+                        grep "image:" backend-deployment.yaml
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Commit and Push Manifests') {
+            steps {
+                script {
+                    dir('manifests-repo') {
+                        sh """
+                        git config user.name "Jenkins CI"
+                        git config user.email "jenkins@ci.example.com"
+                        git add frontend-deployment.yaml backend-deployment.yaml
+                        
+                        if git diff --staged --quiet; then
+                            echo "No changes to commit"
+                        else
+                            git commit -m "CI: Update Notes App images to ${IMAGE_TAG}
+                            
+                            Frontend: ${FRONTEND_IMAGE}:${IMAGE_TAG}
+                            Backend: ${BACKEND_IMAGE}:${IMAGE_TAG}
+                            Build: ${BUILD_DATE}
+                            Commit: ${env.GIT_COMMIT}"
+                            
+                            git push https://${GITHUB_TOKEN}@github.com/who-sam/mind-argocd-pipeline.git main
+                        fi
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Trigger ArgoCD Sync') {
+            steps {
+                script {
+                    sh """
+                    echo "ArgoCD will automatically sync the changes"
+                    echo "Application: notes-app"
+                    echo "Image Tags: ${IMAGE_TAG}"
+                    """
+                }
             }
         }
     }
-    
+
     post {
+        always {
+            script {
+                // Clean up Docker images to free up space
+                sh """
+                docker rmi ${FRONTEND_IMAGE}:${IMAGE_TAG} || true
+                docker rmi ${FRONTEND_IMAGE}:latest || true
+                docker rmi ${BACKEND_IMAGE}:${IMAGE_TAG} || true
+                docker rmi ${BACKEND_IMAGE}:latest || true
+                docker system prune -f || true
+                """
+                // Clean workspace
+                deleteDir()
+            }
+        }
         success {
-            echo '✅ Pipeline completed successfully!'
-            echo "📦 Images tagged with: ${GIT_SHORT_SHA}"
+            echo """
+            ================================================
+            Pipeline completed successfully!
+            ================================================
+            Frontend Image: ${FRONTEND_IMAGE}:${IMAGE_TAG}
+            Backend Image: ${BACKEND_IMAGE}:${IMAGE_TAG}
+            Build Date: ${BUILD_DATE}
+            
+            ArgoCD should sync automatically.
+            Monitor deployment at: ArgoCD Dashboard
+            ================================================
+            """
         }
         failure {
-            echo '❌ Pipeline failed!'
-        }
-        always {
-            echo '🧹 Cleaning up...'
-            sh """
-                docker image prune -f
-                rm -rf manifest-repo
+            echo """
+            ================================================
+            Pipeline failed!
+            ================================================
+            Check the logs above for details.
+            Stage: ${env.STAGE_NAME}
+            ================================================
             """
         }
     }
@@ -235,37 +332,33 @@ pipeline {
 
 ### Jenkins Pipeline Stages Explained
 
-**1. Checkout Source Code**
-- Clones the MIND repository
-- Checks out the main branch
-- Retrieves Git commit SHA for tagging
+**1. Checkout Notes App Code / Checkout Manifests Repo**
+- Clones the MIND repository (main branch)
+- Clones mind-argocd-pipeline into `manifests-repo/` with the `github-token` credential
+- The image tag is the first 7 characters of `GIT_COMMIT`
 
-**2. Build Frontend Image**
-- Changes to frontend directory
-- Builds Docker image using multi-stage Dockerfile
-- Tags with both Git SHA and 'latest'
+**2. Build Docker Images (parallel)**
+- Builds the frontend and backend images from their multi-stage Dockerfiles
+- Tags each with the short commit SHA and `latest`
 
-**3. Build Backend Image**
-- Changes to backend directory
-- Builds Docker image using multi-stage Dockerfile
-- Tags with both Git SHA and 'latest'
+**3. Security Scan (parallel)**
+- Runs `aquasec/trivy:latest` in a container against each image
+- Reports HIGH and CRITICAL vulnerabilities in the build log
+- Report-only: `|| true` and no `--exit-code`, so the stage never fails the build
 
-**4. Security Scan**
-- Installs Trivy scanner if not present
-- Scans both images for vulnerabilities
-- Reports HIGH and CRITICAL issues
-- Non-blocking (exit-code 0)
+**4. Push to Docker Hub**
+- Logs in with `dockerhub-credentials`
+- Pushes the SHA and `latest` tags for both images, then logs out
 
-**5. Push Images**
-- Authenticates with Docker Hub
-- Pushes both tagged versions
-- Cleans up local Docker credentials
+**5. Update K8s Manifests / Commit and Push Manifests**
+- `sed` replaces the image tags in `frontend-deployment.yaml` and `backend-deployment.yaml`
+- Commits as "Jenkins CI" and pushes to mind-argocd-pipeline (skipped if nothing changed)
 
-**6. Update Manifests**
-- Clones ArgoCD manifest repository
-- Updates image tags in deployment files
-- Commits and pushes changes
-- Triggers ArgoCD sync
+**6. Trigger ArgoCD Sync**
+- Only prints a message. ArgoCD picks up the change on its own by polling the repo
+
+**Post**
+- Removes the local images, runs `docker system prune -f` and deletes the workspace
 
 ### GitHub Webhook Configuration
 
@@ -301,12 +394,13 @@ http://your-jenkins-url/github-webhook/
 
 ### ArgoCD Application Configuration
 
+The Application object is **not** committed to any repository; it was created with `argocd app create` / the ArgoCD UI. The YAML below is an equivalent example:
+
 ```yaml
-# argocd-application.yaml
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: mind-notes-app
+  name: notes-app
   namespace: argocd
 spec:
   project: default
@@ -361,7 +455,7 @@ spec:
 
 ### ArgoCD Web UI
 
-**Access URL:** `http://argocd-server-service:80`
+**Access URL:** the ArgoCD server is exposed through a `LoadBalancer` Service (`argocd_service_type` in Terraform). Get the hostname with `kubectl get svc argocd-server -n argocd`.
 
 **Dashboard Features:**
 - Application topology visualization
@@ -380,97 +474,85 @@ spec:
 
 ```dockerfile
 # Build stage
-FROM node:18-alpine AS build
+FROM node:18-alpine as build
 
 WORKDIR /app
 
 # Copy package files
 COPY package*.json ./
-RUN npm ci --only=production
+# RUN npm ci --only=production
+RUN npm ci
 
 # Copy source code
 COPY . .
 
-# Build production bundle
+# Build the app
 RUN npm run build
 
 # Production stage
 FROM nginx:alpine
 
-# Copy custom nginx config
-COPY nginx.conf /etc/nginx/nginx.conf
-
-# Copy built files
+# Copy built app to nginx
 COPY --from=build /app/dist /usr/share/nginx/html
 
-# Expose port
+# Copy nginx config
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+
 EXPOSE 80
 
 CMD ["nginx", "-g", "daemon off;"]
 ```
 
-**Build Optimization:**
-- Multi-stage build reduces image size
-- Only production dependencies included
-- Build artifacts cached
-- Final image: ~25MB
+**Notes:**
+- Multi-stage build: Node is only used to build; the final image is `nginx:alpine` plus the static bundle
+- Image size was not tracked
 
 ### Backend Dockerfile
 
 ```dockerfile
 # Build stage
-FROM golang:1.23-alpine AS build
+FROM golang:1.23-alpine as build
 
 WORKDIR /app
 
-# Copy go mod files
+# Download dependencies
 COPY go.mod go.sum ./
 RUN go mod download
 
 # Copy source code
 COPY . .
 
-# Build binary
-RUN CGO_ENABLED=0 GOOS=linux go build -o /app/server ./cmd/server
+# Create migrations directory if it doesn't exist
+RUN mkdir -p migrations
+
+# Build the application
+RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o main ./cmd
 
 # Production stage
 FROM alpine:latest
 
-# Install CA certificates
 RUN apk --no-cache add ca-certificates
 
 WORKDIR /root/
 
-# Copy binary from build stage
-COPY --from=build /app/server .
+# Copy the binary
+COPY --from=build /app/main .
+COPY --from=build /app/migrations ./migrations
 
 # Expose port
 EXPOSE 8080
 
-CMD ["./server"]
+# Run the binary
+CMD ["./main"]
 ```
 
-**Build Optimization:**
-- Multi-stage build
-- Statically linked binary
-- No Go runtime in production
-- Final image: ~15MB
+**Notes:**
+- Multi-stage build with a statically linked binary (`CGO_ENABLED=0`) on `alpine:latest`
+- The container runs as root (no `USER` instruction), which is worth fixing
 
-### Database Dockerfile
+### Database
 
-```dockerfile
-FROM postgres:15-alpine
-
-# Copy initialization script
-COPY init.sql /docker-entrypoint-initdb.d/
-
-# Environment variables set by Kubernetes secret
-ENV POSTGRES_USER=${POSTGRES_USER}
-ENV POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
-ENV POSTGRES_DB=${POSTGRES_DB}
-
-EXPOSE 5432
-```
+There is no custom database image. The cluster runs the stock `postgres:15-alpine` image, configured through environment variables from the `postgres-secrets` Secret.
 
 ---
 
@@ -478,82 +560,55 @@ EXPOSE 5432
 
 ### Trivy Scanner Configuration
 
-**Scan Command:**
+**Scan Command (as run by the Jenkinsfile):**
 ```bash
-trivy image \
-  --severity HIGH,CRITICAL \
-  --exit-code 1 \
-  --no-progress \
-  whosam1/notes-app-frontend:latest
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+  aquasec/trivy:latest image --severity HIGH,CRITICAL \
+  whosam1/notes-app-frontend:<sha> || true
 ```
 
-**Scan Output:**
-```
-2025-12-01T10:30:00.000Z	INFO	Detected OS: alpine 3.18.4
-2025-12-01T10:30:01.000Z	INFO	Number of language-specific files: 0
-2025-12-01T10:30:01.000Z	INFO	Detecting Alpine vulnerabilities...
-
-Total: 0 (HIGH: 0, CRITICAL: 0)
-```
+**Behavior:** report-only. Trivy exits 0 by default (no `--exit-code`), and `|| true` also swallows errors, so images are pushed whatever the findings. Results are printed in the Jenkins console log.
 
 ### Vulnerability Response
 
-**HIGH Severity:**
-- Investigate immediately
-- Update base image or dependencies
-- Re-run pipeline
+There is no automated gate. Findings have to be reviewed in the build log and fixed by hand (update the base image or dependency and push again).
 
-**CRITICAL Severity:**
-- Block deployment
-- Emergency patch required
-- Security team notification
+To make the scan a gate, remove `|| true` and add `--exit-code 1`; the pipeline would then stop before the push stage on HIGH/CRITICAL findings.
 
 ---
 
 ## Deployment Strategies
 
-### Rolling Update (Default)
+### Rolling Update (Kubernetes default)
+
+The frontend and backend Deployments do not set a `strategy`, so Kubernetes uses its default:
 
 ```yaml
 strategy:
   type: RollingUpdate
   rollingUpdate:
-    maxUnavailable: 1
-    maxSurge: 1
+    maxUnavailable: 25%
+    maxSurge: 25%
 ```
 
 **Process:**
-1. Create 1 new pod (maxSurge: 1)
-2. Wait for new pod to be ready
-3. Terminate 1 old pod (maxUnavailable: 1)
-4. Repeat until all pods updated
+1. Create new pods with the new image
+2. Once they are running, terminate old pods
+3. Repeat until all replicas are updated
 
-**Advantages:**
-- Zero downtime
-- Gradual rollout
-- Easy rollback
+**Caveat:** the frontend and backend have no readiness probes, so Kubernetes treats a pod as ready as soon as its container starts. Zero downtime is therefore not guaranteed.
 
-### Blue-Green Deployment (Alternative)
+The PostgreSQL Deployment uses `strategy: Recreate`, because its ReadWriteOnce volume can only be mounted by one pod at a time. A database update means a short outage.
 
-```yaml
-# Not currently implemented
-# Blue: notes-app-v1 (current)
-# Green: notes-app-v2 (new)
-# Switch traffic via service selector
-```
+### Blue-Green and Canary
 
-### Canary Deployment (Future)
-
-```yaml
-# Planned with Argo Rollouts
-# 10% → 25% → 50% → 100%
-```
+Not implemented. Argo Rollouts would be the natural next step.
 
 ---
 
 ## Rollback Procedures
 
-### Automatic Rollback (Kubernetes)
+### Rollback with kubectl (temporary)
 
 ```bash
 # View deployment history
@@ -566,6 +621,8 @@ kubectl rollout undo deployment/backend -n notes-app
 kubectl rollout undo deployment/backend --to-revision=2 -n notes-app
 ```
 
+Manual `kubectl` changes drift from Git. With self-heal enabled, ArgoCD reverts them almost immediately; without it, the app shows OutOfSync and the next sync overwrites them. The GitOps way to roll back is to `git revert` the Jenkins commit in mind-argocd-pipeline.
+
 ### ArgoCD Rollback
 
 **Via UI:**
@@ -577,10 +634,10 @@ kubectl rollout undo deployment/backend --to-revision=2 -n notes-app
 **Via CLI:**
 ```bash
 # List sync history
-argocd app history mind-notes-app
+argocd app history notes-app
 
-# Rollback to specific sync
-argocd app rollback mind-notes-app 5
+# Rollback to specific sync (auto-sync must be disabled first)
+argocd app rollback notes-app 5
 ```
 
 ### Manual Image Rollback
@@ -596,18 +653,9 @@ kubectl set image deployment/backend \
 
 ## Pipeline Monitoring
 
-### Jenkins Metrics
+### Jenkins
 
-**Key Metrics:**
-- Build success rate
-- Average build duration
-- Queue time
-- Failure rate by stage
-
-**Monitoring Tools:**
-- Jenkins built-in statistics
-- Prometheus metrics (with plugin)
-- Grafana dashboards
+Jenkins' own build history and stage view show success/failure and per-stage duration. No Prometheus plugin or Grafana dashboard was set up for Jenkins.
 
 ### ArgoCD Monitoring
 
