@@ -94,7 +94,7 @@ No DynamoDB table is needed (`use_lockfile = true`).
 
 ## Infrastructure Deployment
 
-> **Known issue:** the root module on `main` currently fails `terraform validate` (undeclared provider aliases `kubernetes.eks`/`helm.eks`, several undeclared variables, and `module.argocd[0]` / `var.region` references in `outputs.tf`). Those need fixing before the steps below will work. See the [Infrastructure Guide](02_INFRASTRUCTURE_GUIDE.md#known-issues).
+> **Check first:** `terraform init -backend=false && terraform validate` should report "Success! The configuration is valid." before you run a real plan.
 
 ### Step 1: Configure Variables
 

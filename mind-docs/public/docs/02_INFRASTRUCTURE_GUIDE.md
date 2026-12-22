@@ -20,7 +20,7 @@
 8. [Cost Estimate](#cost-estimate)
 9. [Recovery](#recovery)
 10. [Infrastructure Pipeline](#infrastructure-pipeline)
-11. [Known Issues](#known-issues)
+11. [Validation](#validation)
 
 ---
 
@@ -639,9 +639,9 @@ Notes:
 
 ---
 
-## Known Issues
+## Validation
 
-The root module on `main` currently does not pass `terraform validate`: `main.tf` references `kubernetes.eks` / `helm.eks` provider aliases that are no longer declared, several variables passed to the ArgoCD and monitoring modules are not declared in the root `variables.tf`, and `outputs.tf` references `module.argocd[0]` and `var.region`. These were introduced in the last refactor and still need fixing.
+The root module passes `terraform fmt -check` and `terraform validate` (no AWS credentials needed: `terraform init -backend=false`). A GitHub Actions job in mind-infra-pipeline runs both on every push. ArgoCD and monitoring are installed only when `enable_argocd` / `enable_monitoring` are true (default `true`).
 
 ---
 
