@@ -1,8 +1,9 @@
 # MIND Security Guide
 
-**Document Version:** 1.0  
-**Last Updated:** December 2025  
-**Classification:** Internal Use
+**Document Version:** 1.1  
+**Last Updated:** December 2026
+
+> MIND is a DEPI DevOps team capstone. This guide separates what is **actually implemented** from **recommended hardening** that was not done. Code blocks are excerpts of the real repositories unless labeled as examples.
 
 ---
 
@@ -16,68 +17,30 @@
 6. [Container Security](#container-security)
 7. [Kubernetes Security](#kubernetes-security)
 8. [Security Monitoring](#security-monitoring)
-9. [Compliance](#compliance)
-10. [Security Best Practices](#security-best-practices)
+9. [Hardening Checklist](#hardening-checklist)
 
 ---
 
 ## Security Overview
 
-### Security Architecture
+### What Is in Place
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Security Layers                          │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  Layer 7: Application Security                                  │
-│  ├─ JWT Authentication                                          │
-│  ├─ Password Hashing (bcrypt)                                   │
-│  ├─ Input Validation                                            │
-│  └─ CORS Policy                                                 │
-│                                                                 │
-│  Layer 6: API Security                                          │
-│  ├─ Rate Limiting                                               │
-│  ├─ Request Validation                                          │
-│  └─ Error Handling                                              │
-│                                                                 │
-│  Layer 5: Container Security                                    │
-│  ├─ Image Scanning (Trivy)                                      │
-│  ├─ Non-root Containers                                         │
-│  ├─ Read-only Filesystems                                       │
-│  └─ Resource Limits                                             │
-│                                                                 │
-│  Layer 4: Kubernetes Security                                   │
-│  ├─ RBAC                                                        │
-│  ├─ Network Policies                                            │
-│  ├─ Pod Security Standards                                      │
-│  └─ Secrets Encryption                                          │
-│                                                                 │
-│  Layer 3: Network Security                                      │
-│  ├─ Security Groups                                             │
-│  ├─ Private Subnets                                             │
-│  ├─ NACLs                                                       │
-│  └─ TLS/HTTPS                                                   │
-│                                                                 │
-│  Layer 2: Infrastructure Security                               │
-│  ├─ IAM Roles & Policies                                        │
-│  ├─ KMS Encryption                                              │
-│  ├─ VPC Isolation                                               │
-│  └─ CloudTrail Logging                                          │
-│                                                                 │
-│  Layer 1: Physical Security                                     │
-│  └─ AWS Data Center Security                                    │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-```
+| Layer | Implemented |
+|-------|-------------|
+| Application | JWT (HS256) auth, bcrypt password hashing, per-user filtering of notes, request binding (email format, password ≥ 6 chars, title required) |
+| Container | Multi-stage images; Trivy scan in CI (report-only); CPU/memory limits on all app pods |
+| Kubernetes | EKS default RBAC; Secrets encrypted at rest with KMS; Secret kept out of Git |
+| Network | Worker nodes in private subnets; security groups for cluster and nodes |
+| Infrastructure | Dedicated IAM roles; IRSA for the EBS CSI driver; EKS control-plane audit logs in CloudWatch |
 
-### Security Principles
+### What Is Not
 
-1. **Defense in Depth** - Multiple layers of security
-2. **Least Privilege** - Minimal permissions required
-3. **Zero Trust** - Never trust, always verify
-4. **Encryption Everywhere** - Data at rest and in transit
-5. **Continuous Monitoring** - Real-time threat detection
+- No TLS anywhere (frontend, backend, ArgoCD and Grafana are plain HTTP behind Classic ELBs)
+- No rate limiting, account lockout or password complexity rules
+- No NetworkPolicies, Pod Security Standards labels or `securityContext` settings
+- Containers run as root (no `USER` in the backend image)
+- No CloudTrail/GuardDuty configuration, alarms or security alerting in the repositories
+- No external secrets manager
 
 ---
 
@@ -85,133 +48,65 @@
 
 ### JWT Authentication
 
-**JWT Token Structure:**
-```json
-{
-  "header": {
-    "alg": "HS256",
-    "typ": "JWT"
-  },
-  "payload": {
-    "user_id": 123,
-    "email": "user@example.com",
-    "exp": 1733097600,
-    "iat": 1733011200
-  },
-  "signature": "HMACSHA256(base64UrlEncode(header) + '.' + base64UrlEncode(payload), secret)"
-}
-```
+Tokens are created in `internal/models/auth.go`:
 
-**Security Features:**
-- **Algorithm**: HMAC-SHA256 (secure)
-- **Expiration**: 24 hours (configurable)
-- **Secret**: Stored in Kubernetes Secret
-- **Validation**: Every request verified
-
-**JWT Middleware (Go):**
 ```go
-func AuthMiddleware(jwtSecret string) gin.HandlerFunc {
-    return func(c *gin.Context) {
-        authHeader := c.GetHeader("Authorization")
-        if authHeader == "" {
-            c.JSON(401, gin.H{"error": "Authorization required"})
-            c.Abort()
-            return
-        }
-        
-        tokenString := strings.TrimPrefix(authHeader, "Bearer ")
-        
-        token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-            // Validate signing method
-            if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-                return nil, fmt.Errorf("unexpected signing method")
-            }
-            return []byte(jwtSecret), nil
-        })
-        
-        if err != nil || !token.Valid {
-            c.JSON(401, gin.H{"error": "Invalid token"})
-            c.Abort()
-            return
-        }
-        
-        claims, ok := token.Claims.(jwt.MapClaims)
-        if !ok {
-            c.JSON(401, gin.H{"error": "Invalid claims"})
-            c.Abort()
-            return
-        }
-        
-        // Set user context
-        c.Set("user_id", int(claims["user_id"].(float64)))
-        c.Next()
-    }
+// GenerateJWT generates a JWT token for a user
+func GenerateJWT(user User) (string, error) {
+	secret := []byte(os.Getenv("JWT_SECRET"))
+	
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id": user.ID,
+		"email":   user.Email,
+		"exp":     time.Now().Add(time.Hour * 24 * 7).Unix(), // 7 days
+		"iat":     time.Now().Unix(),
+	})
+
+	tokenString, err := token.SignedString(secret)
+	if err != nil {
+		return "", err
+	}
+
+	return tokenString, nil
 }
 ```
+
+- **Algorithm:** HS256; `ValidateJWT` rejects tokens that are not signed with an HMAC method
+- **Expiration:** 7 days; no refresh tokens and no server-side revocation
+- **Secret:** `JWT_SECRET` env var, from the `postgres-secrets` Secret in Kubernetes or `.env` locally. If it is empty the backend still signs tokens with an empty key, so always set it.
+- **Validation:** `AuthMiddleware` checks the `Bearer` token on every `/api` route except signup/login/health, then loads the user from the database
 
 ### Password Security
 
-**Hashing Strategy:**
 ```go
-import "golang.org/x/crypto/bcrypt"
 
-// Hash password
+// HashPassword hashes a password using bcrypt
 func HashPassword(password string) (string, error) {
-    bytes, err := bcrypt.GenerateFromPassword([]byte(password), 10)
-    return string(bytes), err
+	bytes, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	return string(bytes), err
 }
 
-// Verify password
-func CheckPassword(password, hash string) bool {
-    err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
-    return err == nil
-}
-```
-
-**Password Requirements:**
-- Minimum length: 8 characters
-- Must contain: uppercase, lowercase, number
-- Maximum attempts: 5 (before lockout)
-- Lockout duration: 15 minutes
-
-**Password Storage:**
-- Algorithm: bcrypt
-- Cost factor: 10 (2^10 iterations)
-- Salt: Automatically generated per password
-- Storage: PostgreSQL (password_hash column)
-
-### Role-Based Access Control (RBAC)
-
-**User Roles:**
-| Role | Permissions | Use Case |
-|------|------------|----------|
-| **User** | CRUD own notes | Standard user |
-| **Admin** | All operations | System admin |
-| **ReadOnly** | View only | Auditor |
-
-**Implementation (Future):**
-```go
-type Role string
-
-const (
-    RoleUser     Role = "user"
-    RoleAdmin    Role = "admin"
-    RoleReadOnly Role = "readonly"
-)
-
-type User struct {
-    ID       int    `json:"id"`
-    Email    string `json:"email"`
-    Role     Role   `json:"role"`
-    // ...
+// CheckPasswordHash compares a password with a hash
+func CheckPasswordHash(password, hash string) bool {
+	err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
+	return err == nil
 }
 ```
+
+- bcrypt with `DefaultCost` (10), per-password salt
+- Stored in the `users.password` column; never returned in API responses (`json:"-"`)
+- Only rule enforced: minimum 6 characters (`binding:"min=6"`)
+- No lockout or throttling after failed logins
+
+### Authorization
+
+There are no roles. Every authenticated user can only read and modify their own notes: all queries filter on `user_id` from the token, and other users' notes return 404.
 
 ---
 
 ## Network Security
 
-### VPC Security Architecture
+### VPC Layout
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -219,155 +114,38 @@ type User struct {
 │                                                             │
 │  ┌──────────────────┐           ┌──────────────────┐        │
 │  │  Public Subnets  │           │ Private Subnets  │        │
-│  │  10.0.1.0/24     │           │  10.0.3.0/24     │        │
-│  │  10.0.2.0/24     │           │  10.0.4.0/24     │        │
+│  │  10.0.1.0/24     │           │  10.0.11.0/24    │        │
+│  │  10.0.2.0/24     │           │  10.0.12.0/24    │        │
 │  │                  │           │                  │        │
-│  │  • NAT Gateway   │───────────│  • EKS Nodes     │        │
-│  │  • Load Balancer │           │  • Pods          │        │
-│  │  • Internet GW   │           │  • Database      │        │
+│  │  • NAT Gateways  │───────────│  • EKS nodes     │        │
+│  │  • Classic ELBs  │           │  • All pods      │        │
+│  │                  │           │    (incl. DB)    │        │
 │  └──────────────────┘           └──────────────────┘        │
 │                                                             │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-### Security Groups
+### Security Groups (modules/security-groups)
 
-**EKS Cluster Security Group:**
-```hcl
-resource "aws_security_group" "eks_cluster" {
-  name        = "${var.cluster_name}-cluster-sg"
-  description = "EKS cluster security group"
-  vpc_id      = var.vpc_id
+| Rule | Port(s) | Source |
+|------|---------|--------|
+| Cluster API | 443 | `0.0.0.0/0` (public endpoint is open) |
+| Node ↔ node | all | node SG |
+| Control plane → nodes | 1025-65535, 443 | cluster SG |
+| SSH to nodes | 22 | `allowed_ssh_ips` (the example uses `203.0.113.0/32`; set your own IP) |
+| Egress | all | `0.0.0.0/0` |
 
-  # Allow HTTPS from anywhere
-  ingress {
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-    description = "HTTPS access to Kubernetes API"
-  }
+There is no separate database security group: PostgreSQL is a pod, reachable only through the `postgres-service` ClusterIP inside the cluster.
 
-  # Allow all outbound
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-    description = "Allow all outbound"
-  }
+### Exposure
 
-  tags = {
-    Name = "${var.cluster_name}-cluster-sg"
-  }
-}
-```
+Four Services of type `LoadBalancer` are reachable from the internet over HTTP: `frontend-service` (80), `backend-service` (8080), `argocd-server` and the Grafana service. The backend does not need its own public load balancer since Nginx already proxies `/api`; switching it to `ClusterIP` would reduce exposure.
 
-**Node Security Group:**
-```hcl
-resource "aws_security_group" "eks_nodes" {
-  name        = "${var.cluster_name}-node-sg"
-  description = "Security group for EKS worker nodes"
-  vpc_id      = var.vpc_id
+### Network Policies (example, not deployed)
 
-  # Allow pods to communicate with each other
-  ingress {
-    from_port   = 0
-    to_port     = 65535
-    protocol    = "tcp"
-    self        = true
-    description = "Allow nodes to communicate with each other"
-  }
+No NetworkPolicies exist, and the VPC CNI's network policy enforcement is not enabled. An example set for this app:
 
-  # Allow worker nodes to receive traffic from cluster control plane
-  ingress {
-    from_port       = 1025
-    to_port         = 65535
-    protocol        = "tcp"
-    security_groups = [aws_security_group.eks_cluster.id]
-    description     = "Allow worker Kubelets to receive communication from cluster control plane"
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-    description = "Allow all outbound"
-  }
-
-  tags = {
-    Name = "${var.cluster_name}-node-sg"
-  }
-}
-```
-
-**Database Security Group:**
-```hcl
-resource "aws_security_group" "database" {
-  name        = "${var.cluster_name}-db-sg"
-  description = "Security group for PostgreSQL database"
-  vpc_id      = var.vpc_id
-
-  # Allow PostgreSQL from nodes only
-  ingress {
-    from_port       = 5432
-    to_port         = 5432
-    protocol        = "tcp"
-    security_groups = [aws_security_group.eks_nodes.id]
-    description     = "Allow PostgreSQL access from EKS nodes"
-  }
-
-  tags = {
-    Name = "${var.cluster_name}-db-sg"
-  }
-}
-```
-
-### Network Policies
-
-**Deny all traffic by default:**
 ```yaml
-# default-deny-all.yaml
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: default-deny-all
-  namespace: notes-app
-spec:
-  podSelector: {}
-  policyTypes:
-  - Ingress
-  - Egress
-```
-
-**Allow frontend to backend:**
-```yaml
-# frontend-to-backend.yaml
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: frontend-to-backend
-  namespace: notes-app
-spec:
-  podSelector:
-    matchLabels:
-      app: backend
-  policyTypes:
-  - Ingress
-  ingress:
-  - from:
-    - podSelector:
-        matchLabels:
-          app: frontend
-    ports:
-    - protocol: TCP
-      port: 8080
-```
-
-**Allow backend to database:**
-```yaml
-# backend-to-database.yaml
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -389,198 +167,109 @@ spec:
       port: 5432
 ```
 
-**Apply network policies:**
-```bash
-kubectl apply -f default-deny-all.yaml
-kubectl apply -f frontend-to-backend.yaml
-kubectl apply -f backend-to-database.yaml
-```
-
 ---
 
 ## Data Encryption
 
-### Encryption at Rest
+### At Rest
 
-**EBS Volume Encryption:**
-```hcl
-resource "aws_ebs_volume" "encrypted" {
-  availability_zone = "us-east-1a"
-  size              = 20
-  encrypted         = true
-  kms_key_id        = aws_kms_key.ebs.arn
-}
-```
+- **Kubernetes Secrets:** envelope encryption with a customer-managed KMS key (rotation enabled):
 
-**Kubernetes Secrets Encryption:**
 ```hcl
-resource "aws_eks_cluster" "main" {
-  # ...
-  
-  encryption_config {
-    provider {
-      key_arn = aws_kms_key.eks.arn
-    }
-    resources = ["secrets"]
-  }
-}
-```
-
-**KMS Key Configuration:**
-```hcl
+# KMS key for EKS encryption
 resource "aws_kms_key" "eks" {
-  description             = "EKS Secret Encryption Key"
+  count                   = var.enable_cluster_encryption ? 1 : 0
+  description             = "KMS key for EKS cluster encryption"
   deletion_window_in_days = 10
   enable_key_rotation     = true
 
-  tags = {
-    Name = "${var.cluster_name}-eks-key"
-  }
-}
-
-resource "aws_kms_alias" "eks" {
-  name          = "alias/${var.cluster_name}-eks"
-  target_key_id = aws_kms_key.eks.key_id
-}
-```
-
-### Encryption in Transit
-
-**TLS/HTTPS Configuration:**
-```nginx
-# nginx.conf
-server {
-    listen 80;
-    server_name _;
-
-    # Redirect HTTP to HTTPS
-    return 301 https://$host$request_uri;
-}
-
-server {
-    listen 443 ssl http2;
-    server_name _;
-
-    # SSL certificates
-    ssl_certificate /etc/nginx/ssl/tls.crt;
-    ssl_certificate_key /etc/nginx/ssl/tls.key;
-
-    # SSL configuration
-    ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers HIGH:!aNULL:!MD5;
-    ssl_prefer_server_ciphers on;
-
-    # HSTS
-    add_header Strict-Transport-Security "max-age=31536000" always;
-
-    location / {
-        root /usr/share/nginx/html;
-        try_files $uri /index.html;
+  tags = merge(
+    var.tags,
+    {
+      Name = "${var.project_name}-${var.environment}-eks-kms"
     }
+  )
 }
 ```
 
-**Database SSL Connection:**
-```go
-// PostgreSQL connection with SSL
-connStr := fmt.Sprintf(
-    "host=%s port=%s user=%s password=%s dbname=%s sslmode=require",
-    host, port, user, password, dbname,
-)
-```
+- **EBS volumes:** the `gp3` StorageClass has `encrypted: "true"` commented out, so the PostgreSQL volume is only encrypted if EBS encryption-by-default is enabled on the AWS account
+- **Terraform state:** S3 backend with `encrypt = true`
+
+### In Transit
+
+Not encrypted. The frontend Nginx listens on port 80 only, the backend serves plain HTTP, and the backend connects to PostgreSQL with `sslmode=disable` (inside the cluster). Adding TLS would mean an Ingress controller (or the AWS Load Balancer Controller) with certificates from ACM or cert-manager.
 
 ---
 
 ## Secrets Management
 
-### Kubernetes Secrets
+### Current Approach
 
-**Create secrets securely:**
-```bash
-# Database credentials
-kubectl create secret generic postgres-secret \
-    --from-literal=POSTGRES_USER=notesapp \
-    --from-literal=POSTGRES_PASSWORD=$(openssl rand -base64 32) \
-    --from-literal=POSTGRES_DB=notesdb \
-    -n notes-app \
-    --dry-run=client -o yaml | kubectl apply -f -
+| Secret | Where it lives |
+|--------|----------------|
+| DB credentials, `JWT_SECRET` | Kubernetes Secret `postgres-secrets`, created by hand from `postgres-secrets.yaml.example` (the real file is git-ignored) |
+| Grafana admin password | `grafana_admin_password` Terraform variable, passed with `set_sensitive` |
+| ArgoCD admin password | Generated by ArgoCD (`argocd-initial-admin-secret`) |
+| AWS account ID, IAM ARNs, SSH CIDR | `terraform.tfvars` (git-ignored; `terraform.tfvars.example` is committed) |
+| Docker Hub and GitHub tokens | Jenkins credentials |
+| Local development | `.env` / `backend/.env` (git-ignored; `.env.example` files are committed) |
 
-# JWT secret
-kubectl create secret generic jwt-secret \
-    --from-literal=JWT_SECRET=$(openssl rand -base64 64) \
-    -n notes-app \
-    --dry-run=client -o yaml | kubectl apply -f -
+**History note:** earlier commits contained a real Kubernetes Secret manifest and a `terraform.tfvars` with an AWS account ID. They were removed from the current tree in December 2026, but they remain in Git history; any values from them should be treated as exposed and rotated.
 
-# Docker registry credentials
-kubectl create secret docker-registry dockerhub-secret \
-    --docker-server=https://index.docker.io/v1/ \
-    --docker-username=whosam1 \
-    --docker-password=${DOCKER_PASSWORD} \
-    --docker-email=email@example.com \
-    -n notes-app
-```
+### How the Backend Reads Them (backend-deployment.yaml, excerpt)
 
-**Using secrets in pods:**
 ```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: backend
-spec:
-  template:
-    spec:
-      containers:
-      - name: backend
         env:
+        - name: DB_HOST
+          value: "postgres-service"
+        - name: DB_PORT
+          value: "5432"
+        - name: DB_USER
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secrets
+              key: DB_USER
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secrets
+              key: DB_PASSWORD
+        - name: DB_NAME
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secrets
+              key: DB_NAME
         - name: JWT_SECRET
           valueFrom:
             secretKeyRef:
-              name: jwt-secret
+              name: postgres-secrets
               key: JWT_SECRET
-        - name: DATABASE_URL
-          valueFrom:
-            secretKeyRef:
-              name: postgres-secret
-              key: DATABASE_URL
 ```
 
-### Secret Rotation
+### Rotating the JWT Secret
 
-**Rotate JWT secret:**
 ```bash
-# 1. Generate new secret
-NEW_SECRET=$(openssl rand -base64 64)
-
-# 2. Update secret
-kubectl create secret generic jwt-secret \
-    --from-literal=JWT_SECRET=${NEW_SECRET} \
-    -n notes-app \
-    --dry-run=client -o yaml | kubectl apply -f -
-
-# 3. Rolling restart backend
+# Edit JWT_SECRET in your local postgres-secrets.yaml, then:
+kubectl apply -f postgres-secrets.yaml
 kubectl rollout restart deployment/backend -n notes-app
-
-# 4. Verify
-kubectl rollout status deployment/backend -n notes-app
 ```
 
-**Rotate database password:**
+All existing tokens become invalid and users must log in again.
+
+### Rotating the Database Password
+
 ```bash
-# 1. Generate new password
 NEW_PASSWORD=$(openssl rand -base64 32)
-
-# 2. Update password in PostgreSQL
-kubectl exec -n notes-app postgres-0 -- psql -U notesapp -c \
-    "ALTER USER notesapp WITH PASSWORD '${NEW_PASSWORD}';"
-
-# 3. Update secret
-kubectl create secret generic postgres-secret \
-    --from-literal=POSTGRES_PASSWORD=${NEW_PASSWORD} \
-    --dry-run=client -o yaml | kubectl apply -f -
-
-# 4. Restart backend
+kubectl exec -n notes-app deploy/postgres -- psql -U postgres -c \
+    "ALTER USER postgres WITH PASSWORD '${NEW_PASSWORD}';"
+# Update POSTGRES_PASSWORD and DB_PASSWORD in postgres-secrets.yaml, then:
+kubectl apply -f postgres-secrets.yaml
 kubectl rollout restart deployment/backend -n notes-app
 ```
+
+### Recommended Next Step (not implemented)
+
+External Secrets Operator with AWS Secrets Manager, or Sealed Secrets, so the Secret can live in Git safely and be synced by ArgoCD.
 
 ---
 
@@ -588,289 +277,88 @@ kubectl rollout restart deployment/backend -n notes-app
 
 ### Image Scanning with Trivy
 
-**Scan images:**
+The CI pipeline scans both images for HIGH/CRITICAL vulnerabilities but does **not** fail the build (`|| true`, no `--exit-code`). To scan by hand:
+
 ```bash
-# Scan frontend
-trivy image whosam1/notes-app-frontend:latest
-
-# Scan backend
-trivy image whosam1/notes-app-backend:latest
-
-# Scan with severity filter
 trivy image --severity HIGH,CRITICAL whosam1/notes-app-backend:latest
-
-# Generate report
-trivy image --format json --output report.json whosam1/notes-app-backend:latest
+trivy image --severity HIGH,CRITICAL whosam1/notes-app-frontend:latest
 ```
 
-### Secure Dockerfile Practices
+### Dockerfiles
 
-**Frontend Dockerfile:**
-```dockerfile
-FROM node:18-alpine AS build
-# ✅ Use specific version
-# ✅ Use Alpine for smaller size
+- Both images are multi-stage builds on Alpine-based images
+- The backend runs as root (no `USER` instruction); the frontend uses the stock `nginx:alpine` image, whose master process runs as root
+- `alpine:latest` / `nginx:alpine` / `aquasec/trivy:latest` are unpinned tags, so builds are not reproducible
 
-WORKDIR /app
+### Pod Security (example, not deployed)
 
-# ✅ Copy only necessary files
-COPY package*.json ./
-RUN npm ci --only=production
+No `securityContext` is set on any pod and the namespace has no Pod Security Standards labels. A hardened backend container would look like:
 
-COPY . .
-RUN npm run build
-
-FROM nginx:alpine
-# ✅ Multi-stage build
-# ✅ Minimal production image
-
-# ✅ Run as non-root user
-RUN addgroup -g 101 -S nginx && \
-    adduser -S -D -H -u 101 -h /var/cache/nginx -s /sbin/nologin -G nginx -g nginx nginx
-
-COPY --from=build /app/dist /usr/share/nginx/html
-COPY nginx.conf /etc/nginx/nginx.conf
-
-# ✅ Read-only root filesystem
-# ✅ Drop all capabilities
-USER nginx
-
-EXPOSE 80
-CMD ["nginx", "-g", "daemon off;"]
-```
-
-### Pod Security Standards
-
-**Apply pod security standards:**
 ```yaml
-# pod-security-standards.yaml
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: notes-app
-  labels:
-    pod-security.kubernetes.io/enforce: restricted
-    pod-security.kubernetes.io/audit: restricted
-    pod-security.kubernetes.io/warn: restricted
+# Example only
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
 ```
 
-**Secure pod configuration:**
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: backend
-spec:
-  securityContext:
-    runAsNonRoot: true
-    runAsUser: 1000
-    fsGroup: 2000
-    seccompProfile:
-      type: RuntimeDefault
-  
-  containers:
-  - name: backend
-    image: whosam1/notes-app-backend:latest
-    securityContext:
-      allowPrivilegeEscalation: false
-      readOnlyRootFilesystem: true
-      capabilities:
-        drop:
-        - ALL
-    resources:
-      limits:
-        cpu: "1"
-        memory: "512Mi"
-      requests:
-        cpu: "100m"
-        memory: "128Mi"
-```
+This requires adding a non-root `USER` to the backend Dockerfile first.
 
 ---
 
 ## Kubernetes Security
 
-### RBAC Configuration
+### RBAC
 
-**Service Account:**
-```yaml
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: notes-app-sa
-  namespace: notes-app
-```
-
-**Role:**
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: notes-app-role
-  namespace: notes-app
-rules:
-- apiGroups: [""]
-  resources: ["pods", "services"]
-  verbs: ["get", "list"]
-- apiGroups: ["apps"]
-  resources: ["deployments"]
-  verbs: ["get", "list"]
-```
-
-**RoleBinding:**
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: notes-app-binding
-  namespace: notes-app
-subjects:
-- kind: ServiceAccount
-  name: notes-app-sa
-  namespace: notes-app
-roleRef:
-  kind: Role
-  name: notes-app-role
-  apiGroup: rbac.authorization.k8s.io
-```
+- The app pods use the namespace's `default` ServiceAccount and do not call the Kubernetes API
+- Cluster access is granted through the `aws-auth` ConfigMap written by Terraform; the example `terraform.tfvars` maps one IAM user to `system:masters` (full admin)
+- ArgoCD runs with its chart's default RBAC
 
 ### Audit Logging
 
-**Enable EKS audit logs:**
-```hcl
-resource "aws_eks_cluster" "main" {
-  # ...
-  
-  enabled_cluster_log_types = [
-    "api",
-    "audit",
-    "authenticator",
-    "controllerManager",
-    "scheduler"
-  ]
-}
-```
+All control-plane log types, including `audit`, are sent to CloudWatch (7-day retention):
 
-**View audit logs:**
 ```bash
-# CloudWatch Logs
-aws logs tail /aws/eks/my-eks-project-dev-cluster/cluster/audit --follow
+aws logs tail /aws/eks/my-eks-project-dev-cluster/cluster --follow \
+    --log-stream-name-prefix kube-apiserver-audit
 
-# Filter for failed authentication
+# Failed requests
 aws logs filter-log-events \
-    --log-group-name /aws/eks/my-eks-project-dev-cluster/cluster/audit \
-    --filter-pattern "responseStatus.code=401"
+    --log-group-name /aws/eks/my-eks-project-dev-cluster/cluster \
+    --log-stream-name-prefix kube-apiserver-audit \
+    --filter-pattern '{ $.responseStatus.code = 401 }'
 ```
 
 ---
 
 ## Security Monitoring
 
-### CloudWatch Alarms
-
-**Failed authentication attempts:**
-```hcl
-resource "aws_cloudwatch_log_metric_filter" "failed_auth" {
-  name           = "failed-auth-attempts"
-  log_group_name = "/aws/eks/${var.cluster_name}/cluster/audit"
-  pattern        = "[... responseStatus.code=401 ...]"
-
-  metric_transformation {
-    name      = "FailedAuthAttempts"
-    namespace = "EKS/Security"
-    value     = "1"
-  }
-}
-
-resource "aws_cloudwatch_metric_alarm" "failed_auth_alarm" {
-  alarm_name          = "${var.cluster_name}-failed-auth"
-  comparison_operator = "GreaterThanThreshold"
-  evaluation_periods  = "1"
-  metric_name         = "FailedAuthAttempts"
-  namespace           = "EKS/Security"
-  period              = "300"
-  statistic           = "Sum"
-  threshold           = "10"
-  alarm_description   = "Alert on multiple failed authentication attempts"
-  alarm_actions       = [aws_sns_topic.alerts.arn]
-}
-```
-
-### Security Scanning
-
-**Automated vulnerability scanning:**
-```yaml
-# security-scan-cronjob.yaml
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  name: security-scan
-  namespace: notes-app
-spec:
-  schedule: "0 2 * * *"  # Daily at 2 AM
-  jobTemplate:
-    spec:
-      template:
-        spec:
-          containers:
-          - name: trivy
-            image: aquasec/trivy:latest
-            command:
-            - /bin/sh
-            - -c
-            - |
-              trivy image --severity HIGH,CRITICAL whosam1/notes-app-frontend:latest
-              trivy image --severity HIGH,CRITICAL whosam1/notes-app-backend:latest
-          restartPolicy: OnFailure
-```
+No security alerting is configured: there are no CloudWatch alarms, metric filters, SNS topics, GuardDuty or scheduled scans in the repositories. kube-prometheus-stack's default alert rules run, but Alertmanager has no receivers. Security-relevant events can only be found by querying the audit logs above.
 
 ---
 
-## Compliance
+## Hardening Checklist
 
-### GDPR Compliance
-
-- ✅ Data encryption at rest and in transit
-- ✅ User consent for data processing
-- ✅ Right to access personal data
-- ✅ Right to delete personal data
-- ✅ Data breach notification procedures
-
-### SOC 2 Compliance
-
-- ✅ Access controls (RBAC, IAM)
-- ✅ Encryption (KMS, TLS)
-- ✅ Logging and monitoring (CloudWatch, CloudTrail)
-- ✅ Change management (GitOps)
-- ✅ Incident response procedures
-
----
-
-## Security Best Practices
-
-### Development
-
-- ✅ Never commit secrets to Git
-- ✅ Use environment variables
-- ✅ Enable branch protection
-- ✅ Require code reviews
-- ✅ Scan dependencies regularly
-
-### Operations
-
-- ✅ Principle of least privilege
-- ✅ Regular security updates
-- ✅ Monitor for anomalies
-- ✅ Incident response plan
-- ✅ Regular backups
-
-### Kubernetes
-
-- ✅ Use namespaces for isolation
-- ✅ Enable RBAC
-- ✅ Use network policies
-- ✅ Scan container images
-- ✅ Run as non-root user
+| Item | Status |
+|------|--------|
+| Secrets kept out of Git (current tree) | ✅ |
+| KMS encryption for Kubernetes Secrets | ✅ |
+| Nodes in private subnets | ✅ |
+| Resource limits on app pods | ✅ |
+| Image scanning | ⚠️ Report-only |
+| SSH CIDR restricted | ⚠️ Depends on your `terraform.tfvars` |
+| TLS for all public endpoints | ❌ |
+| Backend Service as ClusterIP (not public) | ❌ |
+| NetworkPolicies | ❌ |
+| Non-root containers, Pod Security Standards | ❌ |
+| EBS encryption in the StorageClass | ❌ |
+| Login rate limiting / lockout | ❌ |
+| External secrets manager | ❌ |
+| Security alerting | ❌ |
+| Rotate values exposed in Git history | ❌ To do |
 
 ---
 

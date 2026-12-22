@@ -347,16 +347,23 @@ kubectl get hpa -n notes-app -w
 There is no Cluster Autoscaler: node counts only change when you change them. Terraform creates one managed node group per private subnet (AZ) and divides the sizes between them (`ceil(size / number_of_AZs)` each).
 
 ```bash
-# In terraform.tfvars, update:
-node_group_min_size     = 3
-node_group_desired_size = 3
-node_group_max_size     = 10
+# In terraform.tfvars, update the limits:
+node_group_min_size = 3
+node_group_max_size = 10
 
 # Apply
 terraform apply
 ```
 
-Changing the node groups with the AWS CLI also works, but Terraform will undo it on the next apply.
+The node groups have `ignore_changes = [scaling_config[0].desired_size]`, so `node_group_desired_size` only matters at creation. To change the running node count, use the AWS CLI (Terraform will not revert the desired size, but it does enforce min/max):
+
+```bash
+aws eks update-nodegroup-config \
+    --cluster-name my-eks-project-dev-cluster \
+    --nodegroup-name my-eks-project-dev-node-group-1 \
+    --scaling-config desiredSize=3
+# repeat for my-eks-project-dev-node-group-2
+```
 
 ### Manual Scaling
 
@@ -372,7 +379,7 @@ kubectl scale deployment frontend --replicas=5 -n notes-app
 kubectl get pods -n notes-app
 ```
 
-**Scale nodes:** change `node_group_desired_size` in `terraform.tfvars` and run `terraform apply` (see above).
+**Scale nodes:** use `aws eks update-nodegroup-config` on each node group (see above).
 
 Note: if ArgoCD auto-sync with self-heal is enabled, `kubectl scale` on the app Deployments is reverted to the replica counts in Git. Change the manifests in mind-argocd-pipeline instead.
 

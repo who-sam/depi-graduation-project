@@ -1,8 +1,10 @@
 # MIND Infrastructure Guide
 
-**Document Version:** 1.0  
-**Last Updated:** December 2025  
+**Document Version:** 1.1  
+**Last Updated:** December 2026  
 **Repository:** [mind-infra-pipeline](https://github.com/who-sam/mind-infra-pipeline)
+
+> MIND is a DEPI DevOps team capstone (Jul–Dec 2025), not a production system. Code blocks in this guide are excerpts of the real Terraform in mind-infra-pipeline unless they are explicitly labeled as examples.
 
 ---
 
@@ -14,25 +16,22 @@
 4. [VPC and Networking](#vpc-and-networking)
 5. [EKS Cluster Configuration](#eks-cluster-configuration)
 6. [IAM and Security](#iam-and-security)
-7. [Storage and Databases](#storage-and-databases)
-8. [Cost Analysis](#cost-analysis)
-9. [Disaster Recovery](#disaster-recovery)
+7. [Storage](#storage)
+8. [Cost Estimate](#cost-estimate)
+9. [Recovery](#recovery)
 10. [Infrastructure Pipeline](#infrastructure-pipeline)
+11. [Known Issues](#known-issues)
 
 ---
 
 ## Infrastructure Overview
 
-### Design Philosophy
+### Design Goals
 
-The MIND infrastructure follows cloud-native best practices:
-
-- **Infrastructure as Code**: All resources defined in Terraform
-- **Immutable Infrastructure**: Replace rather than modify
-- **High Availability**: Multi-AZ deployment
-- **Security First**: Private subnets, encryption, least privilege
-- **Cost Optimization**: Right-sizing and auto-scaling
-- **Observability**: Comprehensive logging and monitoring
+- **Infrastructure as Code**: AWS resources and the cluster add-ons (ArgoCD, monitoring) are defined in Terraform
+- **Modules**: Separate modules for VPC, IAM, security groups, EKS, ArgoCD and monitoring
+- **Multi-AZ worker nodes**: One managed node group per availability zone
+- **Basic security**: Nodes in private subnets, KMS encryption for Kubernetes Secrets, control-plane logging
 
 ### Infrastructure Components
 
@@ -43,38 +42,31 @@ AWS Account (us-east-1)
 │   ├── Public Subnets (2 AZs)
 │   ├── Private Subnets (2 AZs)
 │   ├── Internet Gateway
-│   ├── NAT Gateway (1 per AZ)
+│   ├── NAT Gateway (1 per AZ, single_nat_gateway = false)
 │   └── Route Tables
 │
-├── EKS Cluster
-│   ├── Control Plane (Managed)
-│   ├── Node Groups
-│   │   ├── t3.medium instances
-│   │   └── Auto-scaling: 3-6 nodes
+├── EKS Cluster (Kubernetes 1.34)
+│   ├── Control Plane (managed by AWS)
+│   ├── Managed node groups: one per private subnet, t3.medium, ON_DEMAND
+│   ├── KMS key for Secret encryption
+│   ├── CloudWatch log group (7-day retention)
 │   └── Add-ons
-│       ├── CoreDNS
-│       ├── kube-proxy
-│       └── VPC CNI
+│       └── aws-ebs-csi-driver (managed add-on, IRSA role)
+│           (CoreDNS, kube-proxy and VPC CNI are the EKS defaults, not managed by Terraform)
 │
 ├── IAM
-│   ├── Cluster Role
-│   ├── Node Role
-│   ├── OIDC Provider
-│   └── Service Account Roles
+│   ├── Cluster role
+│   ├── Node role
+│   ├── OIDC provider (for IRSA)
+│   └── EBS CSI driver role
 │
 ├── Security Groups
-│   ├── EKS Cluster SG
-│   ├── Node SG
-│   └── Database SG
+│   ├── EKS cluster SG
+│   └── Node SG
 │
-├── Storage
-│   ├── EBS Volumes (gp3)
-│   └── EBS Snapshots
-│
-└── Monitoring
-    ├── CloudWatch Logs
-    ├── CloudWatch Metrics
-    └── CloudTrail
+└── Helm releases (on the cluster)
+    ├── ArgoCD (argo-cd chart)
+    └── kube-prometheus-stack (Prometheus, Grafana, Alertmanager)
 ```
 
 ---
@@ -83,58 +75,53 @@ AWS Account (us-east-1)
 
 ### Region and Availability Zones
 
-**Region:** us-east-1 (N. Virginia)
+**Region:** us-east-1 (N. Virginia), configurable with `aws_region`.
 
-**Why us-east-1?**
-- Lowest latency to most US users
-- Broadest service availability
-- Most cost-effective region
-- Best spot instance availability
+**Availability Zones Used:** us-east-1a and us-east-1b.
 
-**Availability Zones Used:**
-- us-east-1a (Primary)
-- us-east-1b (Secondary)
+The Terraform state bucket is in eu-west-1 (see `backend.tf`); only the state lives there.
 
-### Multi-AZ Deployment Strategy
+### Multi-AZ Layout
 
 ```
 ┌────────────────────────────────────────────────────────────┐
 │                    Availability Zone 1a                    │
 ├────────────────────────────────────────────────────────────┤
 │ Public Subnet                  │ Private Subnet            │
-│ 10.0.1.0/24                    │ 10.0.3.0/24               │
+│ 10.0.1.0/24                    │ 10.0.11.0/24              │
 │                                │                           │
-│ • NAT Gateway                  │ • EKS Worker Nodes (1-3)  │
-│ • Load Balancer (1)            │ • Frontend Pods           │
-│                                │ • Backend Pods            │
-│                                │ • Database (Primary)      │
+│ • NAT Gateway                  │ • Node group 1            │
+│ • Classic ELB nodes            │ • App, ArgoCD and         │
+│                                │   monitoring pods         │
 └────────────────────────────────────────────────────────────┘
 
 ┌────────────────────────────────────────────────────────────┐
 │                    Availability Zone 1b                    │
 ├────────────────────────────────────────────────────────────┤
 │ Public Subnet                  │ Private Subnet            │
-│ 10.0.2.0/24                    │ 10.0.4.0/24               │
+│ 10.0.2.0/24                    │ 10.0.12.0/24              │
 │                                │                           │
-│ • NAT Gateway                  │ • EKS Worker Nodes (1-3)  │
-│ • Load Balancer (2)            │ • Frontend Pods           │
-│                                │ • Backend Pods            │
-│                                │ • Database (Standby)      │
+│ • NAT Gateway                  │ • Node group 2            │
+│ • Classic ELB nodes            │ • App, ArgoCD and         │
+│                                │   monitoring pods         │
 └────────────────────────────────────────────────────────────┘
 ```
 
+There is a single PostgreSQL pod. Its EBS volume lives in one AZ, so the database is not replicated across zones.
+
 ### Network Traffic Flow
 
-**Inbound User Request:**
+**Inbound user request (plain HTTP, no TLS):**
 ```
-User → Internet Gateway → Load Balancer → Frontend Pod (Private Subnet)
-                                        → Backend Pod (Private Subnet)
-                                        → Database Pod (Private Subnet)
+User → Classic ELB (frontend-service) → Frontend pod (Nginx)
+                                        └─ /api → backend-service → Backend pod → postgres-service → PostgreSQL pod
 ```
 
-**Outbound Internet Access:**
+The backend also has its own `LoadBalancer` Service (port 8080), so the API is reachable directly as well.
+
+**Outbound internet access:**
 ```
-Pod (Private Subnet) → NAT Gateway → Internet Gateway → Internet
+Pod (private subnet) → NAT Gateway → Internet Gateway → Internet
 ```
 
 ---
@@ -146,190 +133,71 @@ Pod (Private Subnet) → NAT Gateway → Internet Gateway → Internet
 ```
 mind-infra-pipeline/
 │
-├── main.tf                 # Root module orchestration
-├── variables.tf            # Input variables
-├── outputs.tf              # Output values
-├── terraform.tfvars        # Variable values (gitignored)
-├── provider.tf             # AWS provider configuration
-├── backend.tf              # S3 backend for state
-├── versions.tf             # Required provider versions
+├── main.tf                     # Module wiring + aws-auth ConfigMap
+├── variables.tf                # Input variables
+├── outputs.tf                  # Output values
+├── providers.tf                # AWS, Kubernetes and Helm providers
+├── backend.tf                  # S3 backend for state
+├── terraform.tfvars.example    # Sanitized variable template
+├── .terraform.lock.hcl         # Provider lock file
+├── Jenkinsfile                 # apply/destroy pipeline
 │
-├── modules/
-│   ├── vpc/
-│   │   ├── main.tf
-│   │   ├── variables.tf
-│   │   ├── outputs.tf
-│   │   └── README.md
-│   │
-│   ├── eks/
-│   │   ├── main.tf
-│   │   ├── variables.tf
-│   │   ├── outputs.tf
-│   │   └── README.md
-│   │
-│   ├── iam/
-│   │   ├── main.tf
-│   │   ├── variables.tf
-│   │   ├── outputs.tf
-│   │   └── README.md
-│   │
-│   └── security/
-│       ├── main.tf
-│       ├── variables.tf
-│       ├── outputs.tf
-│       └── README.md
-│
-├── scripts/
-│   ├── init.sh            # Initialize Terraform
-│   ├── plan.sh            # Generate plan
-│   └── destroy.sh         # Cleanup script
-│
-└── Jenkinsfile            # CI/CD pipeline
+└── modules/
+    ├── vpc/                    # VPC, subnets, IGW, NAT, routes
+    ├── iam/                    # Cluster and node roles
+    ├── security-groups/        # Cluster and node SGs
+    ├── eks/                    # Cluster, node groups, KMS, logs, EBS CSI add-on + IRSA
+    ├── argocd/                 # ArgoCD Helm release
+    └── monitoring/             # kube-prometheus-stack Helm release, dashboards
 ```
 
-### Main Configuration (main.tf)
+### Backend (backend.tf)
 
 ```hcl
 terraform {
-  required_version = ">= 1.0"
-  
   backend "s3" {
-    bucket         = "mind-terraform-state"
-    key            = "eks/terraform.tfstate"
-    region         = "us-east-1"
-    encrypt        = true
-    dynamodb_table = "terraform-state-lock"
+    bucket       = "hello-devops-production-terraform-state-who"
+    key          = "eks/terraform.tfstate"
+    region       = "eu-west-1"
+    encrypt      = true
+    use_lockfile = true
   }
-}
-
-provider "aws" {
-  region = var.aws_region
-  
-  default_tags {
-    tags = {
-      Project     = "MIND"
-      Environment = var.environment
-      ManagedBy   = "Terraform"
-      Owner       = "DevOps Team"
-    }
-  }
-}
-
-# VPC Module
-module "vpc" {
-  source = "./modules/vpc"
-  
-  vpc_cidr            = var.vpc_cidr
-  availability_zones  = var.availability_zones
-  environment         = var.environment
-  project_name        = var.project_name
-}
-
-# EKS Module
-module "eks" {
-  source = "./modules/eks"
-  
-  cluster_name        = var.cluster_name
-  cluster_version     = var.cluster_version
-  vpc_id              = module.vpc.vpc_id
-  private_subnet_ids  = module.vpc.private_subnet_ids
-  node_instance_types = var.node_instance_types
-  desired_size        = var.desired_node_count
-  min_size            = var.min_node_count
-  max_size            = var.max_node_count
-}
-
-# IAM Module
-module "iam" {
-  source = "./modules/iam"
-  
-  cluster_name = module.eks.cluster_name
-  oidc_provider_arn = module.eks.oidc_provider_arn
-}
-
-# Security Module
-module "security" {
-  source = "./modules/security"
-  
-  vpc_id          = module.vpc.vpc_id
-  cluster_name    = module.eks.cluster_name
-  allowed_ip_cidrs = var.allowed_ip_cidrs
 }
 ```
 
-### Variable Definitions (variables.tf)
+State locking uses S3 native locking (`use_lockfile`), not DynamoDB.
+
+### Variables
+
+All inputs are set in `terraform.tfvars`, which is git-ignored. Copy `terraform.tfvars.example` to start. The relevant defaults from the example:
 
 ```hcl
-variable "aws_region" {
-  description = "AWS region for resources"
-  type        = string
-  default     = "us-east-1"
-}
+project_name = "my-eks-project"
+environment  = "dev"
+aws_region   = "us-east-1"
 
-variable "environment" {
-  description = "Environment name"
-  type        = string
-  default     = "dev"
-  
-  validation {
-    condition     = contains(["dev", "staging", "prod"], var.environment)
-    error_message = "Environment must be dev, staging, or prod"
-  }
-}
+# ============================================================================
+# VPC CONFIGURATION
+# ============================================================================
+vpc_cidr             = "10.0.0.0/16"
+availability_zones   = ["us-east-1a", "us-east-1b"]
+public_subnet_cidrs  = ["10.0.1.0/24", "10.0.2.0/24"]
+private_subnet_cidrs = ["10.0.11.0/24", "10.0.12.0/24"]
+enable_nat_gateway   = true
+single_nat_gateway   = false
+enable_dns_hostnames = true
+enable_dns_support   = true
 
-variable "project_name" {
-  description = "Project name for resource naming"
-  type        = string
-  default     = "mind"
-}
-
-variable "vpc_cidr" {
-  description = "CIDR block for VPC"
-  type        = string
-  default     = "10.0.0.0/16"
-}
-
-variable "availability_zones" {
-  description = "Availability zones to use"
-  type        = list(string)
-  default     = ["us-east-1a", "us-east-1b"]
-}
-
-variable "cluster_name" {
-  description = "EKS cluster name"
-  type        = string
-  default     = "my-eks-project-dev-cluster"
-}
-
-variable "cluster_version" {
-  description = "Kubernetes version"
-  type        = string
-  default     = "1.31"
-}
-
-variable "node_instance_types" {
-  description = "EC2 instance types for nodes"
-  type        = list(string)
-  default     = ["t3.medium"]
-}
-
-variable "desired_node_count" {
-  description = "Desired number of worker nodes"
-  type        = number
-  default     = 3
-}
-
-variable "min_node_count" {
-  description = "Minimum number of worker nodes"
-  type        = number
-  default     = 3
-}
-
-variable "max_node_count" {
-  description = "Maximum number of worker nodes"
-  type        = number
-  default     = 6
-}
+# ============================================================================
+# EKS CONFIGURATION
+# ============================================================================
+cluster_version           = "1.34"
+node_group_desired_size   = 3
+node_group_min_size       = 3
+node_group_max_size       = 6
+node_instance_types       = ["t3.medium"]
+node_disk_size            = 20
+enable_cluster_encryption = true
 ```
 
 ---
@@ -338,157 +206,91 @@ variable "max_node_count" {
 
 ### VPC Configuration
 
-**CIDR Block:** 10.0.0.0/16 (65,536 IP addresses)
+**CIDR Block:** 10.0.0.0/16
 
-**Subnet Allocation:**
+| Subnet Type | CIDR | AZ | Purpose |
+|-------------|------|----|---------|
+| Public 1 | 10.0.1.0/24 | us-east-1a | NAT gateway, load balancers |
+| Public 2 | 10.0.2.0/24 | us-east-1b | NAT gateway, load balancers |
+| Private 1 | 10.0.11.0/24 | us-east-1a | Worker nodes |
+| Private 2 | 10.0.12.0/24 | us-east-1b | Worker nodes |
 
-| Subnet Type | CIDR | AZ | Available IPs | Purpose |
-|-------------|------|----|--------------:|---------|
-| Public 1 | 10.0.1.0/24 | us-east-1a | 251 | NAT, LB |
-| Public 2 | 10.0.2.0/24 | us-east-1b | 251 | NAT, LB |
-| Private 1 | 10.0.3.0/24 | us-east-1a | 251 | Workloads |
-| Private 2 | 10.0.4.0/24 | us-east-1b | 251 | Workloads |
+Public subnets are tagged `kubernetes.io/role/elb = 1` and private subnets `kubernetes.io/role/internal-elb = 1`, so Kubernetes knows where to place load balancers.
 
-### VPC Module (modules/vpc/main.tf)
+### Subnets (modules/vpc/main.tf, excerpt)
 
 ```hcl
-resource "aws_vpc" "main" {
-  cidr_block           = var.vpc_cidr
-  enable_dns_hostnames = true
-  enable_dns_support   = true
-  
-  tags = {
-    Name = "${var.project_name}-${var.environment}-vpc"
-    "kubernetes.io/cluster/${var.cluster_name}" = "shared"
-  }
-}
-
-# Internet Gateway
-resource "aws_internet_gateway" "main" {
-  vpc_id = aws_vpc.main.id
-  
-  tags = {
-    Name = "${var.project_name}-${var.environment}-igw"
-  }
-}
-
-# Public Subnets
 resource "aws_subnet" "public" {
-  count = length(var.availability_zones)
-  
+  count                   = length(var.public_subnet_cidrs)
   vpc_id                  = aws_vpc.main.id
-  cidr_block              = cidrsubnet(var.vpc_cidr, 8, count.index)
+  cidr_block              = var.public_subnet_cidrs[count.index]
   availability_zone       = var.availability_zones[count.index]
   map_public_ip_on_launch = true
-  
-  tags = {
-    Name = "${var.project_name}-${var.environment}-public-${count.index + 1}"
-    "kubernetes.io/role/elb" = "1"
-    "kubernetes.io/cluster/${var.cluster_name}" = "shared"
-  }
+
+  tags = merge(
+    var.tags,
+    {
+      Name = "${var.project_name}-${var.environment}-public-subnet-${count.index + 1}"
+      "kubernetes.io/role/elb" = "1"
+      "kubernetes.io/cluster/${var.project_name}-${var.environment}-cluster" = "shared"
+    }
+  )
 }
 
-# Private Subnets
 resource "aws_subnet" "private" {
-  count = length(var.availability_zones)
-  
+  count             = length(var.private_subnet_cidrs)
   vpc_id            = aws_vpc.main.id
-  cidr_block        = cidrsubnet(var.vpc_cidr, 8, count.index + 2)
+  cidr_block        = var.private_subnet_cidrs[count.index]
   availability_zone = var.availability_zones[count.index]
-  
-  tags = {
-    Name = "${var.project_name}-${var.environment}-private-${count.index + 1}"
-    "kubernetes.io/role/internal-elb" = "1"
-    "kubernetes.io/cluster/${var.cluster_name}" = "shared"
-  }
-}
 
-# Elastic IPs for NAT Gateways
+  tags = merge(
+    var.tags,
+    {
+      Name = "${var.project_name}-${var.environment}-private-subnet-${count.index + 1}"
+      "kubernetes.io/role/internal-elb" = "1"
+      "kubernetes.io/cluster/${var.project_name}-${var.environment}-cluster" = "shared"
+    }
+  )
+}
+```
+
+### NAT Gateways (excerpt)
+
+```hcl
 resource "aws_eip" "nat" {
-  count  = length(var.availability_zones)
+  count  = var.enable_nat_gateway ? (var.single_nat_gateway ? 1 : length(var.availability_zones)) : 0
   domain = "vpc"
-  
-  tags = {
-    Name = "${var.project_name}-${var.environment}-nat-eip-${count.index + 1}"
-  }
-}
 
-# NAT Gateways
-resource "aws_nat_gateway" "main" {
-  count = length(var.availability_zones)
-  
-  allocation_id = aws_eip.nat[count.index].id
-  subnet_id     = aws_subnet.public[count.index].id
-  
-  tags = {
-    Name = "${var.project_name}-${var.environment}-nat-${count.index + 1}"
-  }
-  
+  tags = merge(
+    var.tags,
+    {
+      Name = "${var.project_name}-${var.environment}-nat-eip-${count.index + 1}"
+    }
+  )
+
   depends_on = [aws_internet_gateway.main]
 }
 
-# Route Table: Public
-resource "aws_route_table" "public" {
-  vpc_id = aws_vpc.main.id
-  
-  route {
-    cidr_block = "0.0.0.0/0"
-    gateway_id = aws_internet_gateway.main.id
-  }
-  
-  tags = {
-    Name = "${var.project_name}-${var.environment}-public-rt"
-  }
-}
+resource "aws_nat_gateway" "main" {
+  count         = var.enable_nat_gateway ? (var.single_nat_gateway ? 1 : length(var.availability_zones)) : 0
+  allocation_id = aws_eip.nat[count.index].id
+  subnet_id     = aws_subnet.public[count.index].id
 
-# Route Table Associations: Public
-resource "aws_route_table_association" "public" {
-  count = length(var.availability_zones)
-  
-  subnet_id      = aws_subnet.public[count.index].id
-  route_table_id = aws_route_table.public.id
-}
+  tags = merge(
+    var.tags,
+    {
+      Name = "${var.project_name}-${var.environment}-nat-${count.index + 1}"
+    }
+  )
 
-# Route Tables: Private
-resource "aws_route_table" "private" {
-  count = length(var.availability_zones)
-  
-  vpc_id = aws_vpc.main.id
-  
-  route {
-    cidr_block     = "0.0.0.0/0"
-    nat_gateway_id = aws_nat_gateway.main[count.index].id
-  }
-  
-  tags = {
-    Name = "${var.project_name}-${var.environment}-private-rt-${count.index + 1}"
-  }
-}
-
-# Route Table Associations: Private
-resource "aws_route_table_association" "private" {
-  count = length(var.availability_zones)
-  
-  subnet_id      = aws_subnet.private[count.index].id
-  route_table_id = aws_route_table.private[count.index].id
+  depends_on = [aws_internet_gateway.main]
 }
 ```
 
-### Network Security
+### Not configured
 
-**VPC Flow Logs:**
-```hcl
-resource "aws_flow_log" "main" {
-  iam_role_arn    = aws_iam_role.flow_log.arn
-  log_destination = aws_cloudwatch_log_group.flow_log.arn
-  traffic_type    = "ALL"
-  vpc_id          = aws_vpc.main.id
-}
-```
-
-**Network ACLs:**
-- Default ACL allows all traffic
-- Custom ACLs can be added for additional security layers
+- VPC Flow Logs
+- Custom Network ACLs (the default ACL is used)
 
 ---
 
@@ -496,257 +298,211 @@ resource "aws_flow_log" "main" {
 
 ### Cluster Specifications
 
-**Kubernetes Version:** 1.31  
-**Control Plane:** Managed by AWS (Multi-AZ)  
-**Networking:** VPC CNI plugin  
-**Endpoint Access:** Public and Private
+**Kubernetes Version:** 1.34 (`cluster_version`)  
+**Control Plane:** Managed by AWS  
+**Networking:** Amazon VPC CNI (EKS default)  
+**Endpoint Access:** Public and private (public endpoint open to `0.0.0.0/0`)
 
-### EKS Module (modules/eks/main.tf)
+### Cluster (modules/eks/main.tf, excerpt)
 
 ```hcl
+# EKS Cluster
 resource "aws_eks_cluster" "main" {
-  name     = var.cluster_name
+  name     = "${var.project_name}-${var.environment}-cluster"
+  role_arn = var.cluster_role_arn
   version  = var.cluster_version
-  role_arn = aws_iam_role.cluster.arn
-  
+
   vpc_config {
-    subnet_ids              = var.private_subnet_ids
+    subnet_ids              = concat(var.private_subnet_ids, var.public_subnet_ids)
     endpoint_private_access = true
     endpoint_public_access  = true
-    public_access_cidrs     = ["0.0.0.0/0"]
-    
-    security_group_ids = [aws_security_group.cluster.id]
+    security_group_ids      = [var.cluster_security_group_id]
   }
-  
-  encryption_config {
-    provider {
-      key_arn = aws_kms_key.eks.arn
+
+  dynamic "encryption_config" {
+    for_each = var.enable_cluster_encryption ? [1] : []
+    content {
+      provider {
+        key_arn = aws_kms_key.eks[0].arn
+      }
+      resources = ["secrets"]
     }
-    resources = ["secrets"]
   }
-  
-  enabled_cluster_log_types = [
-    "api",
-    "audit",
-    "authenticator",
-    "controllerManager",
-    "scheduler"
-  ]
-  
+
+  enabled_cluster_log_types = var.cluster_log_types
+
   depends_on = [
-    aws_iam_role_policy_attachment.cluster_AmazonEKSClusterPolicy,
-    aws_iam_role_policy_attachment.cluster_AmazonEKSVPCResourceController,
-    aws_cloudwatch_log_group.eks
+    aws_cloudwatch_log_group.eks_cluster
   ]
-  
-  tags = {
-    Name = var.cluster_name
-  }
+
+  tags = merge(
+    var.tags,
+    {
+      Name = "${var.project_name}-${var.environment}-cluster"
+    }
+  )
 }
 
-# Node Group
+```
+
+### Node Groups (excerpt)
+
+```hcl
+# EKS Node Groups - One per Availability Zone for HA
 resource "aws_eks_node_group" "main" {
+  count           = length(var.private_subnet_ids)
   cluster_name    = aws_eks_cluster.main.name
-  node_group_name = "${var.cluster_name}-node-group"
-  node_role_arn   = aws_iam_role.node.arn
-  subnet_ids      = var.private_subnet_ids
-  
-  instance_types = var.node_instance_types
-  
+  node_group_name = "${var.project_name}-${var.environment}-node-group-${count.index + 1}"
+  node_role_arn   = var.node_role_arn
+  subnet_ids      = [var.private_subnet_ids[count.index]]
+  version         = var.cluster_version
+
   scaling_config {
-    desired_size = var.desired_size
-    max_size     = var.max_size
-    min_size     = var.min_size
+    desired_size = ceil(var.node_group_desired_size / length(var.private_subnet_ids))
+    max_size     = ceil(var.node_group_max_size / length(var.private_subnet_ids))
+    min_size     = ceil(var.node_group_min_size / length(var.private_subnet_ids))
   }
-  
+
   update_config {
     max_unavailable = 1
   }
-  
+
+  instance_types = var.node_instance_types
+  disk_size      = var.node_disk_size
+  capacity_type  = "ON_DEMAND"
+
   labels = {
-    Environment = var.environment
-    NodeGroup   = "primary"
+    role        = "worker"
+    environment = var.environment
+    az          = element(split("/", var.private_subnet_ids[count.index]), 1)
   }
-  
-  tags = {
-    Name = "${var.cluster_name}-node"
-  }
-  
+
+  tags = merge(
+    var.tags,
+    {
+      Name = "${var.project_name}-${var.environment}-node-group-${count.index + 1}"
+      "kubernetes.io/cluster/${var.project_name}-${var.environment}-cluster" = "owned"
+    }
+  )
+
   depends_on = [
-    aws_iam_role_policy_attachment.node_AmazonEKSWorkerNodePolicy,
-    aws_iam_role_policy_attachment.node_AmazonEKS_CNI_Policy,
-    aws_iam_role_policy_attachment.node_AmazonEC2ContainerRegistryReadOnly
+    aws_eks_cluster.main
   ]
-}
 
-# OIDC Provider
-data "tls_certificate" "cluster" {
-  url = aws_eks_cluster.main.identity[0].oidc[0].issuer
-}
-
-resource "aws_iam_openid_connect_provider" "cluster" {
-  client_id_list  = ["sts.amazonaws.com"]
-  thumbprint_list = [data.tls_certificate.cluster.certificates[0].sha1_fingerprint]
-  url             = aws_eks_cluster.main.identity[0].oidc[0].issuer
+  lifecycle {
+    create_before_destroy = true
+    ignore_changes        = [scaling_config[0].desired_size]
+  }
 }
 ```
 
-### Node Group Configuration
+### Node Group Sizing
 
-**Instance Type:** t3.medium
-- 2 vCPUs
-- 4 GB RAM
-- Up to 5 Gbps network
-- EBS-optimized
+Terraform creates **one node group per private subnet** and divides the sizes between them with `ceil(size / 2)`. With the example values (min 3, desired 3, max 6) each group gets min 2, desired 2, max 3, so the cluster runs **4 nodes** and can grow to 6.
 
-**Auto-Scaling:**
-- Minimum: 3 nodes
-- Desired: 3 nodes
-- Maximum: 6 nodes
+`desired_size` is in `ignore_changes`, so after the first apply, changing `node_group_desired_size` has no effect; change it in the console/CLI or adjust `min_size`. There is **no Cluster Autoscaler**, so node counts never change on their own.
 
-**Capacity Planning:**
-
-| Metric | Per Node | 3 Nodes | 6 Nodes |
-|--------|----------|---------|---------|
-| vCPUs | 2 | 6 | 12 |
-| Memory | 4 GB | 12 GB | 24 GB |
-| Pods (max) | 17 | 51 | 102 |
-| Cost/month | ~$30 | ~$90 | ~$180 |
+**Instance Type:** t3.medium (2 vCPU, 4 GiB RAM, up to 17 pods per node with the VPC CNI defaults), 20 GiB root disk.
 
 ### Add-ons
 
+Only the EBS CSI driver is managed by Terraform. It uses an IRSA role bound to the `ebs-csi-controller-sa` service account:
+
 ```hcl
-resource "aws_eks_addon" "coredns" {
-  cluster_name = aws_eks_cluster.main.name
-  addon_name   = "coredns"
-  addon_version = "v1.11.1-eksbuild.4"
+# Get the latest EBS CSI driver version
+data "aws_eks_addon_version" "ebs_csi" {
+  addon_name         = "aws-ebs-csi-driver"
+  kubernetes_version = aws_eks_cluster.main.version
+  most_recent        = true
 }
 
-resource "aws_eks_addon" "kube_proxy" {
-  cluster_name = aws_eks_cluster.main.name
-  addon_name   = "kube-proxy"
-  addon_version = "v1.31.0-eksbuild.1"
-}
+# Install EBS CSI driver as EKS managed addon
+resource "aws_eks_addon" "ebs_csi_driver" {
+  cluster_name             = aws_eks_cluster.main.name
+  addon_name               = "aws-ebs-csi-driver"
+  addon_version            = data.aws_eks_addon_version.ebs_csi.version
+  service_account_role_arn = aws_iam_role.ebs_csi_driver.arn
 
-resource "aws_eks_addon" "vpc_cni" {
-  cluster_name = aws_eks_cluster.main.name
-  addon_name   = "vpc-cni"
-  addon_version = "v1.18.1-eksbuild.1"
-}
+  # Resolve conflicts by overwriting existing resources
+  resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
+
+  # Preserve the addon on deletion (optional - change to false if you want to delete it)
+  preserve = false
 ```
+
+CoreDNS, kube-proxy and the VPC CNI are the defaults EKS installs; their versions are not pinned in Terraform.
+
+### Cluster Access (aws-auth)
+
+`main.tf` writes the `aws-auth` ConfigMap: the node role plus any `additional_iam_users` / `additional_iam_roles` from `terraform.tfvars` (the example grants one IAM user `system:masters`).
+
+### Helm Releases
+
+- **ArgoCD** (`modules/argocd`): `argo-cd` chart, `argocd-server` exposed as a `LoadBalancer`, run with `--insecure` (HTTP only). Server and repo-server have HPA enabled in the chart values (this is ArgoCD's own autoscaling, not the app's).
+- **Monitoring** (`modules/monitoring`): `kube-prometheus-stack` chart, Grafana as a `LoadBalancer`, three custom dashboards, Grafana admin password from the `grafana_admin_password` variable (`set_sensitive`).
 
 ---
 
 ## IAM and Security
 
-### IAM Roles
+### IAM Roles (modules/iam)
 
-**1. Cluster Role**
-```hcl
-resource "aws_iam_role" "cluster" {
-  name = "${var.cluster_name}-cluster-role"
-  
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Action = "sts:AssumeRole"
-      Effect = "Allow"
-      Principal = {
-        Service = "eks.amazonaws.com"
-      }
-    }]
-  })
-}
+| Role | Policies |
+|------|----------|
+| Cluster role | `AmazonEKSClusterPolicy`, `AmazonEKSVPCResourceController` |
+| Node role | `AmazonEKSWorkerNodePolicy`, `AmazonEKS_CNI_Policy`, `AmazonEC2ContainerRegistryReadOnly`, `CloudWatchAgentServerPolicy` |
+| EBS CSI driver role (IRSA) | `AmazonEBSCSIDriverPolicy` |
 
-resource "aws_iam_role_policy_attachment" "cluster_AmazonEKSClusterPolicy" {
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEKSClusterPolicy"
-  role       = aws_iam_role.cluster.name
-}
-```
+### Security Groups (modules/security-groups)
 
-**2. Node Role**
-```hcl
-resource "aws_iam_role" "node" {
-  name = "${var.cluster_name}-node-role"
-  
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Action = "sts:AssumeRole"
-      Effect = "Allow"
-      Principal = {
-        Service = "ec2.amazonaws.com"
-      }
-    }]
-  })
-}
-
-resource "aws_iam_role_policy_attachment" "node_AmazonEKSWorkerNodePolicy" {
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy"
-  role       = aws_iam_role.node.name
-}
-```
-
-### Security Groups
-
-**Cluster Security Group:**
-```hcl
-resource "aws_security_group" "cluster" {
-  name        = "${var.cluster_name}-cluster-sg"
-  description = "EKS cluster security group"
-  vpc_id      = var.vpc_id
-  
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-  
-  tags = {
-    Name = "${var.cluster_name}-cluster-sg"
-  }
-}
-```
+| Rule | Port(s) | Source |
+|------|---------|--------|
+| Cluster API from anywhere | 443 | `0.0.0.0/0` |
+| Node ↔ node | all | node SG |
+| Control plane → nodes | 1025-65535, 443 | cluster SG |
+| SSH to nodes | 22 | `allowed_ssh_ips` (set your own IP; never `0.0.0.0/0`) |
+| Egress | all | `0.0.0.0/0` |
 
 ### Encryption
 
-**KMS Key for EKS:**
-```hcl
-resource "aws_kms_key" "eks" {
-  description             = "EKS Secret Encryption Key"
-  deletion_window_in_days = 10
-  enable_key_rotation     = true
-}
-```
+- **Kubernetes Secrets:** envelope-encrypted with a customer-managed KMS key (`enable_key_rotation = true`) when `enable_cluster_encryption = true`
+- **EBS volumes:** the `gp3` StorageClass has `encrypted: "true"` commented out, so app volumes are not encrypted unless account-level EBS default encryption is on
+- **In transit:** no TLS for the app, ArgoCD or Grafana
 
 ---
 
-## Storage and Databases
+## Storage
 
-### EBS Volumes
+### StorageClass (mind-argocd-pipeline/sc-gp3-csi.yaml)
 
-**Storage Class:**
 ```yaml
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: gp3
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"  # Make it the default
 provisioner: ebs.csi.aws.com
 parameters:
   type: gp3
-  iops: "3000"
-  throughput: "125"
-  encrypted: "true"
+  # encrypted: "true"  # Enable encryption (recommended)
+  # fsType: ext4
 volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+allowVolumeExpansion: true
 ```
 
-**PostgreSQL PVC:**
+### PostgreSQL PVC (mind-argocd-pipeline/postgres-pvc.yaml)
+
 ```yaml
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: postgres-pvc
+  namespace: notes-app
+  labels:
+    app: postgres
 spec:
   accessModes:
     - ReadWriteOnce
@@ -756,118 +512,136 @@ spec:
       storage: 10Gi
 ```
 
----
+`reclaimPolicy: Delete` means the data is deleted with the PVC. There are no EBS snapshots or database backups.
 
-## Cost Analysis
-
-### Monthly Cost Breakdown (Dev Environment)
-
-| Resource | Quantity | Unit Cost | Monthly Cost |
-|----------|----------|-----------|--------------|
-| **EKS Cluster** | 1 | $73/month | $73.00 |
-| **t3.medium Nodes** | 3 | $30.37/month | $91.11 |
-| **NAT Gateways** | 2 | $32.85/month | $65.70 |
-| **EBS gp3 (10GB)** | 1 | $0.80/month | $0.80 |
-| **Load Balancer** | 1 | $16.20/month | $16.20 |
-| **Data Transfer** | Varies | ~$10/month | $10.00 |
-| | | **Total** | **~$256.81/month** |
-
-### Cost Optimization Strategies
-
-1. **Use Spot Instances** for non-critical workloads (60-90% savings)
-2. **Reserved Instances** for production (up to 72% savings)
-3. **Single NAT Gateway** in dev environments
-4. **Auto-scaling** to match demand
-5. **S3 Lifecycle** policies for old backups
+Prometheus (50Gi), Grafana (10Gi) and Alertmanager (10Gi) also use `gp3` volumes.
 
 ---
 
-## Disaster Recovery
+## Cost Estimate
 
-### Backup Strategy
+**Rough estimate** from us-east-1 on-demand list prices, not from an actual bill:
+
+| Resource | Quantity | Approx. Monthly Cost |
+|----------|----------|---------------------:|
+| EKS control plane | 1 | ~$73 |
+| t3.medium nodes | 4 (2 per AZ) | ~$122 |
+| NAT gateways | 2 | ~$66 + data processing |
+| Classic ELBs | 4 (frontend, backend, ArgoCD, Grafana) | ~$73 + data |
+| EBS (node disks, PostgreSQL, Prometheus, Grafana, Alertmanager) | ~160 GiB | ~$12-15 |
+| **Total** | | **roughly $350/month before data transfer** |
+
+Everything is billed by the hour, so the team ran `terraform destroy` when the cluster was not in use.
+
+### Ways to Reduce Cost
+
+1. `single_nat_gateway = true` in non-production environments
+2. One Ingress controller instead of four Classic ELBs
+3. Spot capacity for the node groups
+4. Fewer, smaller nodes for a demo workload this size
+
+---
+
+## Recovery
 
 **Infrastructure:**
-- Terraform state backed up to S3
-- State versioning enabled
-- DynamoDB state locking
+- Terraform state is stored in S3 (`encrypt = true`, S3 native locking)
+- `terraform apply` recreates the whole stack, including ArgoCD and monitoring
 
 **Data:**
-- Daily database snapshots
-- Point-in-time recovery enabled
-- Cross-region replication (production)
-
-### Recovery Procedures
-
-**Infrastructure Recovery:**
-```bash
-# Restore from Terraform state
-terraform init
-terraform plan
-terraform apply
-```
-
-**Data Recovery:**
-```bash
-# Restore from snapshot
-aws rds restore-db-instance-from-db-snapshot \
-  --db-instance-identifier restored-db \
-  --db-snapshot-identifier snapshot-id
-```
+- No automated database backups or snapshots. See the Operations Manual for manual `pg_dump` steps.
 
 ---
 
 ## Infrastructure Pipeline
 
-### Jenkinsfile
+The Jenkinsfile as committed in mind-infra-pipeline:
 
 ```groovy
 pipeline {
     agent any
-    
+
     parameters {
-        choice(name: 'ACTION', choices: ['plan', 'apply', 'destroy'], description: 'Terraform action')
-        booleanParam(name: 'AUTO_APPROVE', defaultValue: false, description: 'Auto-approve apply')
+        choice(
+            choices: ['apply', 'destroy'],
+            description: 'Choose to create or destroy infrastructure',
+            name: 'ACTION'
+        )
     }
-    
+
+    // triggers {
+    //     githubPush()
+    // }
+
     stages {
-        stage('Checkout') {
+        stage('Checkout Code') {
             steps {
-                checkout scm
+                echo "🔹 Checking out repository..."
+                git branch: 'main', url: 'https://github.com/who-sam/mind-infra-pipeline.git'
             }
         }
-        
+
         stage('Terraform Init') {
             steps {
-                sh 'terraform init'
+                echo "🔹 Initializing Terraform..."
+                sh 'terraform init -reconfigure'
             }
         }
-        
+
         stage('Terraform Plan') {
+            when {
+                expression { params.ACTION == 'apply' }
+            }
             steps {
+                echo "🔹 Creating Terraform plan..."
                 sh 'terraform plan -out=tfplan'
             }
         }
-        
-        stage('Approval') {
-            when {
-                expression { params.ACTION == 'apply' && !params.AUTO_APPROVE }
-            }
-            steps {
-                input message: 'Apply Terraform changes?'
-            }
-        }
-        
+
         stage('Terraform Apply') {
             when {
                 expression { params.ACTION == 'apply' }
             }
             steps {
-                sh 'terraform apply tfplan'
+                echo "🔹 Applying Terraform..."
+                sh 'terraform apply -auto-approve tfplan'
+                echo "✅ Infrastructure deployed successfully!"
             }
+        }
+
+        stage('Terraform Destroy') {
+            when {
+                expression { params.ACTION == 'destroy' }
+            }
+            steps {
+                echo "🗑️ Destroying Terraform infrastructure..."
+                sh 'terraform destroy -auto-approve'
+                echo "🔥 Infrastructure destroyed successfully!"
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "🎉 Pipeline completed successfully!"
+        }
+        failure {
+            echo "❌ Pipeline failed!"
         }
     }
 }
 ```
+
+Notes:
+- The job is started by hand and chooses `ACTION=apply` or `ACTION=destroy`. There is no approval step: apply runs with `-auto-approve` on the saved plan.
+- The GitHub push trigger is commented out.
+- `terraform.tfvars` is no longer in the repository, so the job must be given it separately (for example as a Jenkins secret file).
+
+---
+
+## Known Issues
+
+The root module on `main` currently does not pass `terraform validate`: `main.tf` references `kubernetes.eks` / `helm.eks` provider aliases that are no longer declared, several variables passed to the ArgoCD and monitoring modules are not declared in the root `variables.tf`, and `outputs.tf` references `module.argocd[0]` and `var.region`. These were introduced in the last refactor and still need fixing.
 
 ---
 

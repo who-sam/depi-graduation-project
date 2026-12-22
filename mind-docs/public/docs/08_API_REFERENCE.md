@@ -1,9 +1,10 @@
 # MIND API Reference
 
-**Document Version:** 1.0  
-**Last Updated:** December 2025  
-**Base URL:** `http://your-loadbalancer-url`  
-**API Version:** v1
+**Document Version:** 1.1  
+**Last Updated:** December 2026  
+**Base URL:** `http://<frontend-load-balancer>/api` (through Nginx) or `http://localhost:8080/api` (local backend)
+
+> This reference is written from the backend source (`backend/cmd/main.go`, `backend/internal/handlers`, `backend/internal/models`). There is no API versioning, rate limiting, search endpoint or client SDK.
 
 ---
 
@@ -12,961 +13,274 @@
 1. [API Overview](#api-overview)
 2. [Authentication](#authentication)
 3. [Error Handling](#error-handling)
-4. [Rate Limiting](#rate-limiting)
-5. [Authentication Endpoints](#authentication-endpoints)
-6. [Notes Endpoints](#notes-endpoints)
-7. [Health Check Endpoints](#health-check-endpoints)
-8. [Request/Response Examples](#requestresponse-examples)
-9. [SDKs and Client Libraries](#sdks-and-client-libraries)
+4. [Authentication Endpoints](#authentication-endpoints)
+5. [Notes Endpoints](#notes-endpoints)
+6. [Health Check Endpoints](#health-check-endpoints)
+7. [Complete Example](#complete-example)
+8. [Limitations](#limitations)
 
 ---
 
 ## API Overview
 
-### General Information
-
-- **Protocol:** HTTP/1.1
+- **Protocol:** HTTP (no TLS in the deployed setup)
 - **Data Format:** JSON
-- **Character Encoding:** UTF-8
-- **API Style:** RESTful
-- **Authentication:** JWT Bearer Token
+- **Style:** REST-like, Gin router
+- **Authentication:** JWT Bearer token
 
-### Base URLs
+### Endpoints
 
-| Environment | URL | Description |
-|-------------|-----|-------------|
-| **Development** | `http://localhost:8080` | Local development |
-| **Staging** | `http://staging-lb.example.com` | Testing environment |
-| **Production** | `http://prod-lb.example.com` | Production environment |
+| Method | Path | Auth | Handler |
+|--------|------|------|---------|
+| GET | `/health` | No | inline in `main.go` |
+| GET | `/api/health` | No | inline in `main.go` |
+| POST | `/api/auth/signup` | No | `Signup` |
+| POST | `/api/auth/login` | No | `Login` |
+| GET | `/api/profile` | Yes | `GetProfile` |
+| GET | `/api/notes` | Yes | `GetNotes` |
+| POST | `/api/notes` | Yes | `CreateNote` |
+| GET | `/api/notes/:id` | Yes | `GetNote` |
+| PUT | `/api/notes/:id` | Yes | `UpdateNote` |
+| DELETE | `/api/notes/:id` | Yes | `DeleteNote` |
+| PATCH | `/api/notes/:id/star` | Yes | `ToggleStarNote` |
 
-### HTTP Methods
+### CORS
 
-| Method | Usage |
-|--------|-------|
-| `GET` | Retrieve resources |
-| `POST` | Create new resources |
-| `PUT` | Update existing resources |
-| `DELETE` | Delete resources |
-| `PATCH` | Partial update (not used) |
-
-### Common Headers
-
-```http
-Content-Type: application/json
-Authorization: Bearer <jwt_token>
-Accept: application/json
-```
+The backend only allows the origin `http://localhost:3000` (local Vite dev server). In the cluster the browser calls the API on the same origin through Nginx, so CORS does not apply.
 
 ---
 
 ## Authentication
 
-### Authentication Flow
+### Flow
 
-```
-1. Register new user
-   POST /api/auth/register
-   ↓
-2. Receive JWT token
-   ↓
-3. Include token in subsequent requests
-   Authorization: Bearer <token>
-   ↓
-4. Token expires after 24 hours
-   ↓
-5. Login again to get new token
-```
+1. `POST /api/auth/signup` or `POST /api/auth/login` returns a `token`
+2. The frontend stores it in `localStorage`
+3. Every protected request sends `Authorization: Bearer <token>`
 
-### JWT Token Format
+### Token
 
-```
-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoxLCJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20iLCJleHAiOjE3MzMwOTc2MDAsImlhdCI6MTczMzAxMTIwMH0.signature
-```
+- HS256, signed with the `JWT_SECRET` environment variable
+- Claims: `user_id`, `email`, `iat`, `exp`
+- Valid for **7 days**; there is no refresh endpoint and no server-side logout
 
-**Decoded Payload:**
-```json
-{
-  "user_id": 1,
-  "email": "user@example.com",
-  "exp": 1733097600,
-  "iat": 1733011200
-}
-```
+### Middleware Behaviour
 
-### Using the Token
+`AuthMiddleware` rejects the request with `401` when:
 
-**In HTTP Header:**
-```http
-GET /api/notes HTTP/1.1
-Host: api.example.com
-Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
-Content-Type: application/json
-```
-
-**In cURL:**
-```bash
-curl -H "Authorization: Bearer YOUR_TOKEN" \
-     -H "Content-Type: application/json" \
-     http://api.example.com/api/notes
-```
-
-**In JavaScript:**
-```javascript
-fetch('http://api.example.com/api/notes', {
-  headers: {
-    'Authorization': `Bearer ${token}`,
-    'Content-Type': 'application/json'
-  }
-})
-```
+| Condition | `error` message |
+|-----------|-----------------|
+| No `Authorization` header | `Authorization header required` |
+| Header does not start with `Bearer ` | `Invalid authorization header format` |
+| Bad signature, wrong algorithm or expired | `Invalid or expired token` |
+| `user_id` claim missing | `Invalid token claims` |
+| User no longer exists | `User not found` |
 
 ---
 
 ## Error Handling
 
-### Error Response Format
+All errors are returned as:
 
 ```json
-{
-  "error": "Error message describing what went wrong",
-  "code": "ERROR_CODE",
-  "details": {
-    "field": "additional context"
-  }
-}
+{ "error": "message" }
 ```
 
-### HTTP Status Codes
-
-| Code | Status | Description |
-|------|--------|-------------|
-| `200` | OK | Request succeeded |
-| `201` | Created | Resource created successfully |
-| `204` | No Content | Success, no response body |
-| `400` | Bad Request | Invalid request format |
-| `401` | Unauthorized | Missing or invalid authentication |
-| `403` | Forbidden | Authenticated but not authorized |
-| `404` | Not Found | Resource doesn't exist |
-| `409` | Conflict | Resource already exists |
-| `422` | Unprocessable Entity | Validation error |
-| `429` | Too Many Requests | Rate limit exceeded |
-| `500` | Internal Server Error | Server error |
-| `503` | Service Unavailable | Service temporarily down |
-
-### Common Error Responses
-
-**Unauthorized (401):**
-```json
-{
-  "error": "Authorization header required"
-}
-```
-
-**Not Found (404):**
-```json
-{
-  "error": "Note not found"
-}
-```
-
-**Validation Error (422):**
-```json
-{
-  "error": "Validation failed",
-  "details": {
-    "title": "Title is required",
-    "content": "Content must be at least 1 character"
-  }
-}
-```
-
----
-
-## Rate Limiting
-
-### Limits
-
-| Endpoint Type | Rate Limit | Window |
-|---------------|------------|--------|
-| Authentication | 10 requests | 15 minutes |
-| Notes API | 100 requests | 1 minute |
-| Search | 30 requests | 1 minute |
-
-### Rate Limit Headers
-
-```http
-X-RateLimit-Limit: 100
-X-RateLimit-Remaining: 95
-X-RateLimit-Reset: 1733011260
-```
-
-### Rate Limit Exceeded Response
-
-```json
-HTTP/1.1 429 Too Many Requests
-Content-Type: application/json
-
-{
-  "error": "Rate limit exceeded",
-  "retry_after": 60
-}
-```
+| Status | Used for |
+|--------|----------|
+| 200 | Success |
+| 201 | Created (signup, create note) |
+| 400 | Invalid JSON or failed validation (the message is Gin's validator error text) |
+| 401 | Authentication failures, wrong email/password |
+| 404 | Note not found, or it belongs to another user |
+| 409 | Email already exists (signup) |
+| 500 | Database errors, token generation failure |
 
 ---
 
 ## Authentication Endpoints
 
-### Register User
+### Sign Up
 
-Create a new user account.
+`POST /api/auth/signup`
 
-**Endpoint:** `POST /api/auth/register`
+**Body:**
 
-**Request Body:**
-```json
-{
-  "email": "user@example.com",
-  "password": "SecurePassword123!"
-}
-```
+| Field | Type | Rules |
+|-------|------|-------|
+| `email` | string | required, valid email |
+| `password` | string | required, at least 6 characters |
 
-**Validation Rules:**
-- `email`: Valid email format, unique
-- `password`: Minimum 8 characters
-
-**Success Response (201):**
-```json
-{
-  "user": {
-    "id": 1,
-    "email": "user@example.com",
-    "created_at": "2025-12-01T10:00:00Z",
-    "updated_at": "2025-12-01T10:00:00Z"
-  },
-  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-}
-```
-
-**Error Responses:**
-
-*Email already exists (409):*
-```json
-{
-  "error": "Email already registered"
-}
-```
-
-*Invalid email format (400):*
-```json
-{
-  "error": "Invalid email format"
-}
-```
-
-*Password too short (400):*
-```json
-{
-  "error": "Password must be at least 8 characters"
-}
-```
-
-**Example cURL:**
 ```bash
-curl -X POST http://api.example.com/api/auth/register \
+curl -X POST http://localhost:8080/api/auth/signup \
   -H "Content-Type: application/json" \
-  -d '{
-    "email": "user@example.com",
-    "password": "SecurePassword123!"
-  }'
+  -d '{"email":"user@example.com","password":"secret123"}'
 ```
 
----
+**201 Created:**
 
-### Login
-
-Authenticate existing user and receive JWT token.
-
-**Endpoint:** `POST /api/auth/login`
-
-**Request Body:**
 ```json
 {
-  "email": "user@example.com",
-  "password": "SecurePassword123!"
-}
-```
-
-**Success Response (200):**
-```json
-{
+  "token": "<jwt>",
   "user": {
-    "id": 1,
-    "email": "user@example.com"
-  },
-  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-}
-```
-
-**Error Responses:**
-
-*Invalid credentials (401):*
-```json
-{
-  "error": "Invalid email or password"
-}
-```
-
-*Account locked (403):*
-```json
-{
-  "error": "Account locked due to multiple failed attempts",
-  "retry_after": 900
-}
-```
-
-**Example cURL:**
-```bash
-curl -X POST http://api.example.com/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{
+    "id": 2,
     "email": "user@example.com",
-    "password": "SecurePassword123!"
-  }'
+    "created_at": "<timestamp>",
+    "updated_at": "<timestamp>",
+    "notes": null
+  }
+}
+```
+
+**Errors:** `400` (validation), `409` `Email already exists`, `500`.
+
+### Log In
+
+`POST /api/auth/login`
+
+Same body and response shape as sign up, with status `200`.
+
+**Errors:** `400` (validation), `401` `Invalid credentials` (unknown email or wrong password), `500`.
+
+A demo account is seeded at startup: `demo@example.com` / `demo123456`.
+
+### Current User
+
+`GET /api/profile` (auth required)
+
+**200 OK:**
+
+```json
+{ "user": { "id": 1, "email": "demo@example.com", "created_at": "<timestamp>", "updated_at": "<timestamp>", "notes": null } }
 ```
 
 ---
 
 ## Notes Endpoints
 
-### Get All Notes
+All notes endpoints require authentication and only operate on the caller's own notes.
 
-Retrieve all notes for the authenticated user.
+### Note Object
 
-**Endpoint:** `GET /api/notes`
+| Field | Type | Notes |
+|-------|------|-------|
+| `id` | number | |
+| `user_id` | number | owner |
+| `title` | string | required on create |
+| `content` | string | |
+| `color` | string | free text; the UI uses `customyellow`, `customred`, `customgreen`, `customblue`, `custompurple` |
+| `status` | string | free text, default `note`; the UI uses `note`, `todo:inprogress`, `todo:done`, `todo:nostatus` |
+| `starred` | boolean | default `false` |
+| `created_at`, `updated_at` | string | RFC 3339 timestamps |
 
-**Authentication:** Required
+Successful notes responses wrap the result in `data`.
 
-**Query Parameters:**
+### List Notes
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `status` | string | No | Filter by status |
-| `color` | string | No | Filter by color |
-| `starred` | boolean | No | Filter starred notes |
-| `sort` | string | No | Sort field (default: created_at) |
-| `order` | string | No | Sort order: asc/desc (default: desc) |
-| `limit` | integer | No | Number of results (default: 50, max: 100) |
-| `offset` | integer | No | Pagination offset (default: 0) |
+`GET /api/notes`
 
-**Success Response (200):**
+Returns every (non-deleted) note of the user. No pagination, sorting or filtering parameters.
+
 ```json
-{
-  "notes": [
-    {
-      "id": 1,
-      "user_id": 1,
-      "title": "My First Note",
-      "content": "This is the content of my note",
-      "color": "yellow",
-      "status": "pending",
-      "starred": false,
-      "created_at": "2025-12-01T10:00:00Z",
-      "updated_at": "2025-12-01T10:00:00Z"
-    },
-    {
-      "id": 2,
-      "user_id": 1,
-      "title": "Another Note",
-      "content": "More content here",
-      "color": "blue",
-      "status": "completed",
-      "starred": true,
-      "created_at": "2025-12-01T11:00:00Z",
-      "updated_at": "2025-12-01T11:30:00Z"
-    }
-  ],
-  "total": 2,
-  "limit": 50,
-  "offset": 0
-}
+{ "data": [ { "id": 1, "user_id": 1, "title": "My note", "content": "...", "color": "customblue", "starred": false, "status": "note", "created_at": "<timestamp>", "updated_at": "<timestamp>" } ] }
 ```
 
-**Example cURL:**
-```bash
-# Get all notes
-curl -H "Authorization: Bearer YOUR_TOKEN" \
-     http://api.example.com/api/notes
+### Get Note
 
-# Get starred notes only
-curl -H "Authorization: Bearer YOUR_TOKEN" \
-     "http://api.example.com/api/notes?starred=true"
-
-# Get notes with specific status
-curl -H "Authorization: Bearer YOUR_TOKEN" \
-     "http://api.example.com/api/notes?status=completed"
-```
-
----
-
-### Get Single Note
-
-Retrieve a specific note by ID.
-
-**Endpoint:** `GET /api/notes/:id`
-
-**Authentication:** Required
-
-**Path Parameters:**
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `id` | integer | Yes | Note ID |
-
-**Success Response (200):**
-```json
-{
-  "id": 1,
-  "user_id": 1,
-  "title": "My First Note",
-  "content": "This is the content of my note",
-  "color": "yellow",
-  "status": "pending",
-  "starred": false,
-  "created_at": "2025-12-01T10:00:00Z",
-  "updated_at": "2025-12-01T10:00:00Z"
-}
-```
-
-**Error Responses:**
-
-*Not found (404):*
-```json
-{
-  "error": "Note not found"
-}
-```
-
-*Unauthorized access (403):*
-```json
-{
-  "error": "You don't have permission to access this note"
-}
-```
-
-**Example cURL:**
-```bash
-curl -H "Authorization: Bearer YOUR_TOKEN" \
-     http://api.example.com/api/notes/1
-```
-
----
+`GET /api/notes/:id` → `200 {"data": note}` or `404 {"error": "Note not found"}`.
 
 ### Create Note
 
-Create a new note.
+`POST /api/notes`
 
-**Endpoint:** `POST /api/notes`
-
-**Authentication:** Required
-
-**Request Body:**
-```json
-{
-  "title": "New Note Title",
-  "content": "Note content goes here",
-  "color": "blue",
-  "status": "pending"
-}
-```
-
-**Field Specifications:**
-
-| Field | Type | Required | Constraints |
-|-------|------|----------|-------------|
-| `title` | string | Yes | Max 200 characters |
-| `content` | string | Yes | Min 1 character |
-| `color` | string | Yes | One of: yellow, blue, green, pink, purple |
-| `status` | string | Yes | One of: pending, in-progress, completed, archived |
-
-**Success Response (201):**
-```json
-{
-  "id": 3,
-  "user_id": 1,
-  "title": "New Note Title",
-  "content": "Note content goes here",
-  "color": "blue",
-  "status": "pending",
-  "starred": false,
-  "created_at": "2025-12-01T12:00:00Z",
-  "updated_at": "2025-12-01T12:00:00Z"
-}
-```
-
-**Error Responses:**
-
-*Validation error (400):*
-```json
-{
-  "error": "Validation failed",
-  "details": {
-    "title": "Title is required and must be less than 200 characters",
-    "color": "Color must be one of: yellow, blue, green, pink, purple"
-  }
-}
-```
-
-**Example cURL:**
 ```bash
-curl -X POST http://api.example.com/api/notes \
-  -H "Authorization: Bearer YOUR_TOKEN" \
+curl -X POST http://localhost:8080/api/notes \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{
-    "title": "New Note",
-    "content": "This is my new note",
-    "color": "green",
-    "status": "pending"
-  }'
+  -d '{"title":"First note","content":"Hello","color":"customblue","status":"todo:inprogress"}'
 ```
 
----
+Only `title` is required. If `status` is empty it becomes `note`.
+
+**201 Created:** `{"data": note}`. **Errors:** `400` (missing title / bad JSON), `500`.
 
 ### Update Note
 
-Update an existing note.
+`PUT /api/notes/:id`
 
-**Endpoint:** `PUT /api/notes/:id`
+Body fields (all optional): `title`, `content`, `color`, `status`, `starred` (boolean).
 
-**Authentication:** Required
+Only non-empty strings are applied, so a field cannot be cleared by sending `""`. `starred` is applied whenever it is present.
 
-**Path Parameters:**
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `id` | integer | Yes | Note ID |
-
-**Request Body:**
-```json
-{
-  "title": "Updated Title",
-  "content": "Updated content",
-  "color": "pink",
-  "status": "in-progress",
-  "starred": true
-}
-```
-
-**Note:** All fields are optional. Only include fields you want to update.
-
-**Success Response (200):**
-```json
-{
-  "id": 1,
-  "user_id": 1,
-  "title": "Updated Title",
-  "content": "Updated content",
-  "color": "pink",
-  "status": "in-progress",
-  "starred": true,
-  "created_at": "2025-12-01T10:00:00Z",
-  "updated_at": "2025-12-01T13:00:00Z"
-}
-```
-
-**Error Responses:**
-
-*Not found (404):*
-```json
-{
-  "error": "Note not found"
-}
-```
-
-*Validation error (400):*
-```json
-{
-  "error": "Invalid color value"
-}
-```
-
-**Example cURL:**
-```bash
-# Update title only
-curl -X PUT http://api.example.com/api/notes/1 \
-  -H "Authorization: Bearer YOUR_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"title": "New Title"}'
-
-# Update multiple fields
-curl -X PUT http://api.example.com/api/notes/1 \
-  -H "Authorization: Bearer YOUR_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "status": "completed",
-    "starred": true
-  }'
-```
-
----
+**200 OK:** `{"data": note}`. **Errors:** `400`, `404`, `500`.
 
 ### Delete Note
 
-Delete a note permanently.
+`DELETE /api/notes/:id`
 
-**Endpoint:** `DELETE /api/notes/:id`
+Soft delete (GORM sets `deleted_at`; the note no longer appears in any response).
 
-**Authentication:** Required
+**200 OK:**
 
-**Path Parameters:**
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `id` | integer | Yes | Note ID |
-
-**Success Response (204):**
-```
-No content (empty response body)
-```
-
-**Error Responses:**
-
-*Not found (404):*
 ```json
-{
-  "error": "Note not found"
-}
+{ "message": "Note deleted successfully" }
 ```
 
-*Unauthorized (403):*
-```json
-{
-  "error": "You don't have permission to delete this note"
-}
-```
+**Errors:** `404`, `500`.
 
-**Example cURL:**
-```bash
-curl -X DELETE http://api.example.com/api/notes/1 \
-  -H "Authorization: Bearer YOUR_TOKEN"
-```
+### Toggle Star
 
----
+`PATCH /api/notes/:id/star` (no body)
 
-### Search Notes
-
-Search notes by title or content.
-
-**Endpoint:** `GET /api/notes/search`
-
-**Authentication:** Required
-
-**Query Parameters:**
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `q` | string | Yes | Search query |
-| `limit` | integer | No | Results limit (default: 20, max: 100) |
-
-**Success Response (200):**
-```json
-{
-  "notes": [
-    {
-      "id": 1,
-      "user_id": 1,
-      "title": "Meeting Notes",
-      "content": "Discussion about project timeline",
-      "color": "yellow",
-      "status": "pending",
-      "starred": false,
-      "created_at": "2025-12-01T10:00:00Z",
-      "updated_at": "2025-12-01T10:00:00Z"
-    }
-  ],
-  "query": "meeting",
-  "total": 1
-}
-```
-
-**Example cURL:**
-```bash
-# Search for "meeting"
-curl -H "Authorization: Bearer YOUR_TOKEN" \
-     "http://api.example.com/api/notes/search?q=meeting"
-
-# Search with limit
-curl -H "Authorization: Bearer YOUR_TOKEN" \
-     "http://api.example.com/api/notes/search?q=project&limit=10"
-```
+Flips `starred` and returns `200 {"data": note}`. **Errors:** `404`, `500`.
 
 ---
 
 ## Health Check Endpoints
 
-### Application Health
+`GET /health` and `GET /api/health` (no auth):
 
-Check if the API is running and healthy.
-
-**Endpoint:** `GET /health`
-
-**Authentication:** Not required
-
-**Success Response (200):**
 ```json
-{
-  "status": "healthy",
-  "timestamp": "2025-12-01T10:00:00Z",
-  "version": "1.0.0"
-}
+{ "message": "Notes API is running", "status": "ok" }
 ```
 
-**Example cURL:**
-```bash
-curl http://api.example.com/health
-```
-
-### Database Health
-
-Check database connectivity.
-
-**Endpoint:** `GET /health/db`
-
-**Authentication:** Not required
-
-**Success Response (200):**
-```json
-{
-  "status": "healthy",
-  "database": "connected",
-  "response_time_ms": 5
-}
-```
-
-**Error Response (503):**
-```json
-{
-  "status": "unhealthy",
-  "database": "disconnected",
-  "error": "connection timeout"
-}
-```
+They do not check the database. There are no readiness/liveness probes using them in the Kubernetes manifests.
 
 ---
 
-## Request/Response Examples
+## Complete Example
 
-### Complete User Journey
-
-**1. Register:**
 ```bash
-curl -X POST http://api.example.com/api/auth/register \
+API=http://localhost:8080/api
+
+# Log in with the demo account
+TOKEN=$(curl -s -X POST $API/auth/login \
   -H "Content-Type: application/json" \
-  -d '{
-    "email": "john@example.com",
-    "password": "SecurePass123!"
-  }'
+  -d '{"email":"demo@example.com","password":"demo123456"}' | jq -r .token)
 
-# Response:
-{
-  "user": {"id": 1, "email": "john@example.com"},
-  "token": "eyJhbGci..."
-}
+# Create a note
+ID=$(curl -s -X POST $API/notes \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"title":"Shopping","content":"milk, eggs"}' | jq -r .data.id)
+
+# Star it
+curl -s -X PATCH $API/notes/$ID/star -H "Authorization: Bearer $TOKEN"
+
+# List notes
+curl -s $API/notes -H "Authorization: Bearer $TOKEN"
+
+# Delete it
+curl -s -X DELETE $API/notes/$ID -H "Authorization: Bearer $TOKEN"
 ```
 
-**2. Create Note:**
-```bash
-curl -X POST http://api.example.com/api/notes \
-  -H "Authorization: Bearer eyJhbGci..." \
-  -H "Content-Type: application/json" \
-  -d '{
-    "title": "My First Note",
-    "content": "Hello World",
-    "color": "blue",
-    "status": "pending"
-  }'
-
-# Response:
-{
-  "id": 1,
-  "title": "My First Note",
-  "content": "Hello World",
-  "color": "blue",
-  "status": "pending",
-  "starred": false,
-  "created_at": "2025-12-01T10:00:00Z"
-}
-```
-
-**3. Get All Notes:**
-```bash
-curl -H "Authorization: Bearer eyJhbGci..." \
-     http://api.example.com/api/notes
-
-# Response:
-{
-  "notes": [
-    {
-      "id": 1,
-      "title": "My First Note",
-      "content": "Hello World",
-      "color": "blue",
-      "status": "pending",
-      "starred": false
-    }
-  ],
-  "total": 1
-}
-```
-
-**4. Update Note:**
-```bash
-curl -X PUT http://api.example.com/api/notes/1 \
-  -H "Authorization: Bearer eyJhbGci..." \
-  -H "Content-Type: application/json" \
-  -d '{
-    "status": "completed",
-    "starred": true
-  }'
-
-# Response:
-{
-  "id": 1,
-  "status": "completed",
-  "starred": true,
-  "updated_at": "2025-12-01T11:00:00Z"
-}
-```
-
-**5. Delete Note:**
-```bash
-curl -X DELETE http://api.example.com/api/notes/1 \
-  -H "Authorization: Bearer eyJhbGci..."
-
-# Response: 204 No Content
-```
+The frontend's own client is `frontend/src/services/api.js` (a small `fetch` wrapper with `authAPI` and `notesAPI`); there is no published SDK.
 
 ---
 
-## SDKs and Client Libraries
+## Limitations
 
-### JavaScript/TypeScript Client
-
-```javascript
-// Example client implementation
-class MindAPIClient {
-  constructor(baseURL, token = null) {
-    this.baseURL = baseURL;
-    this.token = token;
-  }
-
-  setToken(token) {
-    this.token = token;
-  }
-
-  async request(method, endpoint, data = null) {
-    const headers = {
-      'Content-Type': 'application/json',
-    };
-
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
-    }
-
-    const options = {
-      method,
-      headers,
-    };
-
-    if (data) {
-      options.body = JSON.stringify(data);
-    }
-
-    const response = await fetch(`${this.baseURL}${endpoint}`, options);
-    
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error || 'Request failed');
-    }
-
-    return response.status === 204 ? null : await response.json();
-  }
-
-  // Authentication
-  async register(email, password) {
-    const data = await this.request('POST', '/api/auth/register', { email, password });
-    this.setToken(data.token);
-    return data;
-  }
-
-  async login(email, password) {
-    const data = await this.request('POST', '/api/auth/login', { email, password });
-    this.setToken(data.token);
-    return data;
-  }
-
-  // Notes
-  async getNotes(params = {}) {
-    const query = new URLSearchParams(params).toString();
-    return this.request('GET', `/api/notes${query ? '?' + query : ''}`);
-  }
-
-  async getNote(id) {
-    return this.request('GET', `/api/notes/${id}`);
-  }
-
-  async createNote(noteData) {
-    return this.request('POST', '/api/notes', noteData);
-  }
-
-  async updateNote(id, noteData) {
-    return this.request('PUT', `/api/notes/${id}`, noteData);
-  }
-
-  async deleteNote(id) {
-    return this.request('DELETE', `/api/notes/${id}`);
-  }
-
-  async searchNotes(query, limit = 20) {
-    return this.request('GET', `/api/notes/search?q=${encodeURIComponent(query)}&limit=${limit}`);
-  }
-}
-
-// Usage
-const client = new MindAPIClient('http://api.example.com');
-
-// Register
-await client.register('user@example.com', 'password123');
-
-// Create note
-const note = await client.createNote({
-  title: 'My Note',
-  content: 'Content here',
-  color: 'blue',
-  status: 'pending'
-});
-
-// Get all notes
-const { notes } = await client.getNotes({ status: 'pending' });
-```
-
----
-
-## Postman Collection
-
-Download the complete Postman collection:
-
-[MIND API Postman Collection](https://www.postman.com/mind-api/collection)
-
-**Import into Postman:**
-1. Open Postman
-2. Click "Import"
-3. Select the JSON file
-4. Configure environment variables:
-   - `base_url`: Your API URL
-   - `token`: Your JWT token (auto-populated after login)
-
----
-
-**Documentation Complete! 🎉**
-
-For questions or support, contact: support@mind-project.com
+- No rate limiting or login throttling
+- No pagination or server-side search
+- No validation of `color` / `status` values or field lengths
+- No API versioning
+- Health endpoints do not check database connectivity

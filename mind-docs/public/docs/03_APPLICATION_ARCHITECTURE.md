@@ -1,8 +1,10 @@
 # MIND Application Architecture
 
-**Document Version:** 1.0  
-**Last Updated:** December 2025  
+**Document Version:** 1.1  
+**Last Updated:** December 2026  
 **Repository:** [MIND](https://github.com/who-sam/MIND)
+
+> Code blocks in this document are excerpts of the real source in the MIND repository unless they are labeled as examples.
 
 ---
 
@@ -13,10 +15,10 @@
 3. [Frontend Architecture](#frontend-architecture)
 4. [Backend Architecture](#backend-architecture)
 5. [Database Design](#database-design)
-6. [API Specification](#api-specification)
+6. [API Summary](#api-summary)
 7. [Authentication & Authorization](#authentication--authorization)
 8. [Data Flow](#data-flow)
-9. [Performance Optimization](#performance-optimization)
+9. [Known Limitations](#known-limitations)
 10. [Error Handling](#error-handling)
 
 ---
@@ -28,31 +30,24 @@
 | Layer | Technology | Version | Purpose |
 |-------|-----------|---------|---------|
 | **Frontend** | React | 18.2 | User interface |
-| **Build Tool** | Vite | Latest | Development & building |
-| **Styling** | Tailwind CSS | Latest | UI styling |
+| **Routing** | React Router | 6.x | Client-side routes |
+| **Build Tool** | Vite | 5.x | Dev server & production build |
+| **Styling** | Tailwind CSS (CDN script) + Font Awesome (CDN) | — | UI styling and icons |
 | **Backend** | Go | 1.23 | API server |
-| **Framework** | Gin | Latest | HTTP routing |
+| **Framework** | Gin | 1.9.1 | HTTP routing |
+| **ORM** | GORM + pgx driver | 1.25.5 | Data access and auto-migration |
 | **Database** | PostgreSQL | 15 | Data persistence |
-| **Authentication** | JWT | Latest | Stateless auth |
-| **Password Hashing** | bcrypt | Latest | Secure storage |
+| **Authentication** | golang-jwt (HS256) | v5.2.0 | Stateless auth |
+| **Password Hashing** | bcrypt (golang.org/x/crypto) | — | Password storage |
 
 ### Application Features
 
-**Core Functionality:**
-- User authentication (register/login)
-- Note CRUD operations (Create, Read, Update, Delete)
-- Note categorization with colors and statuses
-- Search and filter capabilities
-- Star/favorite notes
-- Responsive design
-
-**Technical Features:**
-- RESTful API design
-- JWT-based authentication
-- Real-time validation
-- Error handling and recovery
-- Secure password storage
-- CORS enabled for cross-origin requests
+- Sign up and log in (email + password, minimum 6 characters)
+- Create, view, edit and delete notes
+- Note color (5 options) and status (Note, In Progress, Done, No Status)
+- Star/unstar notes, starred-notes page
+- Search notes by title (client-side filter)
+- Demo account seeded on startup: `demo@example.com` / `demo123456`
 
 ---
 
@@ -65,37 +60,34 @@
 │                     Presentation Layer                      │
 │                                                             │
 │  ┌───────────────────────────────────────────────────────┐  │
-│  │  React Application (Port 80)                          │  │
-│  │  ├─ Components (UI Elements)                          │  │
-│  │  ├─ Pages (Route Views)                               │  │
-│  │  ├─ Services (API Calls)                              │  │
-│  │  ├─ Context (State Management)                        │  │
-│  │  └─ Utils (Helper Functions)                          │  │
+│  │  React SPA served by Nginx (Port 80)                  │  │
+│  │  ├─ pages/      (route views)                         │  │
+│  │  ├─ components/ (UI elements)                         │  │
+│  │  └─ services/api.js (fetch wrapper)                   │  │
+│  │  Nginx proxies /api → backend-service:8080            │  │
 │  └───────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────┘
-                            ↓ HTTP/HTTPS
+                            ↓ HTTP (JSON)
 ┌─────────────────────────────────────────────────────────────┐
 │                      Business Logic Layer                   │
 │                                                             │
 │  ┌───────────────────────────────────────────────────────┐  │
 │  │  Go API Server (Port 8080)                            │  │
-│  │  ├─ Routes (HTTP Endpoints)                           │  │
-│  │  ├─ Controllers (Request Handlers)                    │  │
-│  │  ├─ Services (Business Logic)                         │  │
-│  │  ├─ Middleware (Auth, CORS, Logging)                  │  │
-│  │  └─ Models (Data Structures)                          │  │
+│  │  ├─ cmd/main.go         (routes, CORS, seed user)     │  │
+│  │  ├─ internal/handlers   (auth, notes, middleware)     │  │
+│  │  ├─ internal/models     (GORM models, JWT, bcrypt)    │  │
+│  │  ├─ internal/db         (connection, AutoMigrate)     │  │
+│  │  └─ internal/utils      (JSON error helper)           │  │
 │  └───────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────┘
-                            ↓ SQL
+                            ↓ SQL (GORM)
 ┌─────────────────────────────────────────────────────────────┐
 │                        Data Layer                           │
 │                                                             │
 │  ┌───────────────────────────────────────────────────────┐  │
-│  │  PostgreSQL Database (Port 5432)                      │  │
+│  │  PostgreSQL 15 (Port 5432)                            │  │
 │  │  ├─ users table                                       │  │
-│  │  ├─ notes table                                       │  │
-│  │  ├─ Indexes                                           │  │
-│  │  └─ Constraints                                       │  │
+│  │  └─ notes table (soft delete via deleted_at)          │  │
 │  └───────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -103,16 +95,16 @@
 ### Communication Patterns
 
 **Frontend ↔ Backend:**
-- Protocol: HTTP/HTTPS
+- Protocol: HTTP (no TLS in the deployed setup)
 - Format: JSON
-- Authentication: JWT in Authorization header
-- Content-Type: application/json
+- Authentication: `Authorization: Bearer <token>`
+- The SPA calls relative `/api/...` URLs. Nginx (in the cluster) or the Vite dev proxy (locally) forwards them to the backend.
 
 **Backend ↔ Database:**
-- Protocol: PostgreSQL Wire Protocol
-- Driver: lib/pq (Go)
-- Connection Pool: 10-25 connections
-- SSL Mode: require (production)
+- GORM with the `gorm.io/driver/postgres` (pgx) driver
+- DSN built from `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_PORT`
+- `sslmode=disable` (traffic stays inside the cluster)
+- GORM's default connection pool settings; no tuning
 
 ---
 
@@ -122,259 +114,98 @@
 
 ```
 frontend/
-├── public/
-│   └── vite.svg
+├── index.html            # Loads Tailwind and Font Awesome from CDNs
+├── nginx.conf            # SPA fallback + /api proxy to backend-service
 ├── src/
-│   ├── assets/           # Static assets
-│   ├── components/       # Reusable UI components
-│   │   ├── Auth/
-│   │   │   ├── LoginForm.jsx
-│   │   │   └── RegisterForm.jsx
-│   │   ├── Notes/
-│   │   │   ├── NoteCard.jsx
-│   │   │   ├── NoteForm.jsx
-│   │   │   ├── NoteList.jsx
-│   │   │   └── NoteFilters.jsx
-│   │   └── Common/
-│   │       ├── Header.jsx
-│   │       ├── Footer.jsx
-│   │       └── Loading.jsx
-│   ├── pages/            # Page components
-│   │   ├── Home.jsx
-│   │   ├── Login.jsx
-│   │   ├── Register.jsx
-│   │   └── Dashboard.jsx
-│   ├── services/         # API service layer
-│   │   ├── api.js
-│   │   ├── authService.js
-│   │   └── notesService.js
-│   ├── context/          # React Context
-│   │   └── AuthContext.jsx
-│   ├── utils/            # Utility functions
-│   │   ├── validators.js
-│   │   └── formatters.js
-│   ├── App.jsx           # Root component
+│   ├── App.jsx           # Routes
 │   ├── main.jsx          # Entry point
-│   └── index.css         # Global styles
-├── Dockerfile            # Production build
-├── Dockerfile.dev        # Development build
+│   ├── index.css
+│   ├── pages/
+│   │   ├── LoginPage.jsx
+│   │   ├── NotesPage.jsx
+│   │   ├── CreateNotePage.jsx
+│   │   ├── EditNotePage.jsx
+│   │   └── StarredNotesPage.jsx
+│   ├── components/
+│   │   ├── NoteCard.jsx
+│   │   ├── NotesGrid.jsx
+│   │   ├── NotesHeader.jsx
+│   │   ├── SideMiniMenu.jsx
+│   │   ├── Star.jsx
+│   │   └── StatusBadge.jsx
+│   ├── services/
+│   │   └── api.js        # fetch wrapper, authAPI, notesAPI
+│   └── data/
+│       └── notesData.js  # Static sample data (legacy)
+├── Dockerfile            # Multi-stage: node build → nginx
+├── Dockerfile.dev
 ├── package.json
-├── vite.config.js
-└── tailwind.config.js
+└── vite.config.js        # Dev server on :3000, proxies /api to :8080
 ```
 
-### Key Components
+(`login.html` and `notes.html` at the root are older static prototypes.)
 
-**1. Authentication Context**
+### Routes (src/App.jsx)
 
 ```javascript
-// src/context/AuthContext.jsx
-import React, { createContext, useState, useEffect } from 'react';
-import { authService } from '../services/authService';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import LoginPage from './pages/LoginPage';
+import NotesPage from './pages/NotesPage';
+import CreateNotePage from './pages/CreateNotePage';
+import EditNotePage from './pages/EditNotePage';
+import StarredNotesPage from './pages/StarredNotesPage';
+import './index.css';
 
-export const AuthContext = createContext();
-
-export const AuthProvider = ({ children }) => {
-  const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [token, setToken] = useState(localStorage.getItem('token'));
-
-  useEffect(() => {
-    if (token) {
-      authService.verifyToken(token)
-        .then(userData => setUser(userData))
-        .catch(() => logout())
-        .finally(() => setLoading(false));
-    } else {
-      setLoading(false);
-    }
-  }, [token]);
-
-  const login = async (email, password) => {
-    const { user, token } = await authService.login(email, password);
-    localStorage.setItem('token', token);
-    setToken(token);
-    setUser(user);
-  };
-
-  const logout = () => {
-    localStorage.removeItem('token');
-    setToken(null);
-    setUser(null);
-  };
-
+function App() {
   return (
-    <AuthContext.Provider value={{ user, login, logout, loading }}>
-      {children}
-    </AuthContext.Provider>
+    <BrowserRouter>
+      <Routes>
+        <Route path="/" element={<Navigate to="/login" replace />} />
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="/notes" element={<NotesPage />} />
+        <Route path="/create-note" element={<CreateNotePage />} />
+        <Route path="/edit-note/:id" element={<EditNotePage />} />
+        <Route path="/starred" element={<StarredNotesPage />} />
+      </Routes>
+    </BrowserRouter>
   );
-};
+}
+
+export default App;
 ```
 
-**2. API Service Layer**
+Each page checks `authAPI.isAuthenticated()` (a token exists in localStorage) on mount and redirects to `/login` otherwise. There is no route guard component and no React Context; state is local to each page.
+
+### API Client (src/services/api.js, excerpt)
 
 ```javascript
-// src/services/api.js
-import axios from 'axios';
+const API_BASE_URL = '/api';
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080';
+// Helper function to make API requests
+async function apiRequest(endpoint, options = {}) {
+  const token = localStorage.getItem('token');
+  
+  const config = {
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token && { Authorization: `Bearer ${token}` }),
+      ...options.headers,
+    },
+    ...options,
+  };
 
-const api = axios.create({
-  baseURL: API_URL,
-  headers: {
-    'Content-Type': 'application/json',
-  },
-});
-
-// Request interceptor for adding auth token
-api.interceptors.request.use(
-  (config) => {
-    const token = localStorage.getItem('token');
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
-    }
-    return config;
-  },
-  (error) => Promise.reject(error)
-);
-
-// Response interceptor for handling errors
-api.interceptors.response.use(
-  (response) => response,
-  (error) => {
-    if (error.response?.status === 401) {
-      localStorage.removeItem('token');
-      window.location.href = '/login';
-    }
-    return Promise.reject(error);
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, config);
+  
+  if (!response.ok) {
+    const error = await response.json();
+    throw new Error(error.error || 'API request failed');
   }
-);
 
-export default api;
+  return response.json();
+}
 ```
 
-**3. Notes Service**
-
-```javascript
-// src/services/notesService.js
-import api from './api';
-
-export const notesService = {
-  // Get all notes for logged-in user
-  getNotes: async () => {
-    const response = await api.get('/api/notes');
-    return response.data;
-  },
-
-  // Get single note by ID
-  getNoteById: async (id) => {
-    const response = await api.get(`/api/notes/${id}`);
-    return response.data;
-  },
-
-  // Create new note
-  createNote: async (noteData) => {
-    const response = await api.post('/api/notes', noteData);
-    return response.data;
-  },
-
-  // Update existing note
-  updateNote: async (id, noteData) => {
-    const response = await api.put(`/api/notes/${id}`, noteData);
-    return response.data;
-  },
-
-  // Delete note
-  deleteNote: async (id) => {
-    const response = await api.delete(`/api/notes/${id}`);
-    return response.data;
-  },
-
-  // Search notes
-  searchNotes: async (query) => {
-    const response = await api.get(`/api/notes/search?q=${encodeURIComponent(query)}`);
-    return response.data;
-  },
-};
-```
-
-**4. Note Card Component**
-
-```javascript
-// src/components/Notes/NoteCard.jsx
-import React from 'react';
-import { Star, Trash2, Edit } from 'lucide-react';
-
-const NoteCard = ({ note, onEdit, onDelete, onToggleStar }) => {
-  const colorClasses = {
-    yellow: 'bg-yellow-100 border-yellow-300',
-    blue: 'bg-blue-100 border-blue-300',
-    green: 'bg-green-100 border-green-300',
-    pink: 'bg-pink-100 border-pink-300',
-    purple: 'bg-purple-100 border-purple-300',
-  };
-
-  const statusLabels = {
-    pending: 'Pending',
-    'in-progress': 'In Progress',
-    completed: 'Completed',
-    archived: 'Archived',
-  };
-
-  return (
-    <div className={`p-4 rounded-lg border-2 ${colorClasses[note.color]} relative`}>
-      <button
-        onClick={() => onToggleStar(note.id)}
-        className="absolute top-2 right-2"
-      >
-        <Star
-          className={`w-5 h-5 ${note.starred ? 'fill-yellow-400 text-yellow-400' : 'text-gray-400'}`}
-        />
-      </button>
-      
-      <h3 className="font-bold text-lg mb-2 pr-8">{note.title}</h3>
-      <p className="text-gray-700 mb-4">{note.content}</p>
-      
-      <div className="flex items-center justify-between">
-        <span className="text-xs bg-white px-2 py-1 rounded">
-          {statusLabels[note.status]}
-        </span>
-        
-        <div className="flex gap-2">
-          <button
-            onClick={() => onEdit(note)}
-            className="p-1 hover:bg-white rounded"
-          >
-            <Edit className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => onDelete(note.id)}
-            className="p-1 hover:bg-white rounded text-red-500"
-          >
-            <Trash2 className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
-      
-      <div className="text-xs text-gray-500 mt-2">
-        {new Date(note.updated_at).toLocaleDateString()}
-      </div>
-    </div>
-  );
-};
-
-export default NoteCard;
-```
-
-### State Management
-
-**Approach:** React Context API + Local State
-
-**Why not Redux?**
-- Application complexity doesn't justify Redux overhead
-- Context API sufficient for authentication state
-- Local state works well for component-specific data
-- Reduces bundle size and complexity
+`notesAPI` wraps `GET/POST /notes`, `GET/PUT/DELETE /notes/:id` and `PATCH /notes/:id/star`, and returns the `data` field of each response.
 
 ---
 
@@ -385,223 +216,188 @@ export default NoteCard;
 ```
 backend/
 ├── cmd/
-│   └── server/
-│       └── main.go         # Application entry point
+│   └── main.go                     # Entry point: env, DB init, seed, CORS, routes
 ├── internal/
-│   ├── config/
-│   │   └── config.go       # Configuration management
-│   ├── database/
-│   │   └── database.go     # Database connection
+│   ├── db/
+│   │   └── database.go             # GORM connection + AutoMigrate
 │   ├── handlers/
-│   │   ├── auth.go         # Authentication handlers
-│   │   └── notes.go        # Notes handlers
-│   ├── middleware/
-│   │   ├── auth.go         # JWT middleware
-│   │   ├── cors.go         # CORS middleware
-│   │   └── logger.go       # Logging middleware
+│   │   ├── auth_handler.go         # Signup, Login, GetProfile
+│   │   ├── auth_middleware.go      # JWT middleware
+│   │   └── notes_handler.go        # Notes CRUD + toggle star
 │   ├── models/
-│   │   ├── user.go         # User model
-│   │   └── note.go         # Note model
-│   ├── repository/
-│   │   ├── user_repo.go    # User data access
-│   │   └── note_repo.go    # Note data access
-│   └── services/
-│       ├── auth_service.go # Authentication logic
-│       └── note_service.go # Notes business logic
-├── migrations/
-│   └── init.sql            # Database schema
+│   │   ├── user.go                 # User, Note, request/response types
+│   │   └── auth.go                 # bcrypt + JWT helpers
+│   └── utils/
+│       └── response.go             # ErrorJSON / SuccessJSON helpers
 ├── Dockerfile
 ├── Dockerfile.dev
 ├── go.mod
 └── go.sum
 ```
 
-### Main Application (cmd/server/main.go)
+There is no SQL migration file; the schema is created by `AutoMigrate`.
+
+### Routes (cmd/main.go, excerpt)
 
 ```go
-package main
+	// Health check
+	r.GET("/health", func(c *gin.Context) {
+		c.JSON(200, gin.H{"status": "ok", "message": "Notes API is running"})
+	})
 
-import (
-    "log"
-    "os"
-    
-    "github.com/gin-gonic/gin"
-    "github.com/who-sam/MIND/internal/config"
-    "github.com/who-sam/MIND/internal/database"
-    "github.com/who-sam/MIND/internal/handlers"
-    "github.com/who-sam/MIND/internal/middleware"
-)
+	r.GET("/api/health", func(c *gin.Context) {
+		c.JSON(200, gin.H{"status": "ok", "message": "Notes API is running"})
+	})
 
-func main() {
-    // Load configuration
-    cfg := config.Load()
-    
-    // Connect to database
-    db, err := database.Connect(cfg.DatabaseURL)
-    if err != nil {
-        log.Fatal("Failed to connect to database:", err)
-    }
-    defer db.Close()
-    
-    // Initialize Gin router
-    router := gin.Default()
-    
-    // Apply middleware
-    router.Use(middleware.CORS())
-    router.Use(middleware.Logger())
-    
-    // Public routes
-    auth := handlers.NewAuthHandler(db, cfg.JWTSecret)
-    router.POST("/api/auth/register", auth.Register)
-    router.POST("/api/auth/login", auth.Login)
-    
-    // Protected routes
-    authorized := router.Group("/api")
-    authorized.Use(middleware.AuthMiddleware(cfg.JWTSecret))
-    {
-        notes := handlers.NewNotesHandler(db)
-        authorized.GET("/notes", notes.GetNotes)
-        authorized.GET("/notes/:id", notes.GetNote)
-        authorized.POST("/notes", notes.CreateNote)
-        authorized.PUT("/notes/:id", notes.UpdateNote)
-        authorized.DELETE("/notes/:id", notes.DeleteNote)
-        authorized.GET("/notes/search", notes.SearchNotes)
-    }
-    
-    // Health check
-    router.GET("/health", func(c *gin.Context) {
-        c.JSON(200, gin.H{"status": "healthy"})
-    })
-    
-    // Start server
-    port := os.Getenv("PORT")
-    if port == "" {
-        port = "8080"
-    }
-    
-    log.Printf("Server starting on port %s", port)
-    if err := router.Run(":" + port); err != nil {
-        log.Fatal("Failed to start server:", err)
-    }
+	// Auth routes (public)
+	auth := r.Group("/api/auth")
+	{
+		auth.POST("/signup", handlers.Signup)
+		auth.POST("/login", handlers.Login)
+	}
+
+	// Protected routes
+	api := r.Group("/api")
+	api.Use(handlers.AuthMiddleware())
+	{
+		// User routes
+		api.GET("/profile", handlers.GetProfile)
+
+		// Notes routes
+		api.GET("/notes", handlers.GetNotes)
+		api.POST("/notes", handlers.CreateNote)
+		api.GET("/notes/:id", handlers.GetNote)
+		api.PUT("/notes/:id", handlers.UpdateNote)
+		api.DELETE("/notes/:id", handlers.DeleteNote)
+		api.PATCH("/notes/:id/star", handlers.ToggleStarNote)
+	}
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
+	log.Printf("Server starting on port %s", port)
+	log.Fatal(r.Run(":" + port))
 }
 ```
 
-### Models
+CORS is a small inline middleware in `main.go` that allows `http://localhost:3000` only (enough for local development; in the cluster the browser talks to the backend through Nginx on the same origin).
 
-**User Model (internal/models/user.go)**
+### Models (internal/models/user.go)
 
 ```go
 package models
 
 import (
-    "time"
-    
-    "golang.org/x/crypto/bcrypt"
+	"time"
+
+	"gorm.io/gorm"
 )
 
 type User struct {
-    ID           int       `json:"id"`
-    Email        string    `json:"email"`
-    PasswordHash string    `json:"-"`
-    CreatedAt    time.Time `json:"created_at"`
-    UpdatedAt    time.Time `json:"updated_at"`
+	ID        uint      `json:"id" gorm:"primarykey"`
+	Email     string    `json:"email" gorm:"uniqueIndex;not null"`
+	Password  string    `json:"-" gorm:"not null"` // password hash, never expose
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Notes     []Note    `json:"notes" gorm:"foreignKey:UserID"`
 }
-
-func (u *User) SetPassword(password string) error {
-    hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-    if err != nil {
-        return err
-    }
-    u.PasswordHash = string(hash)
-    return nil
-}
-
-func (u *User) CheckPassword(password string) bool {
-    err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password))
-    return err == nil
-}
-```
-
-**Note Model (internal/models/note.go)**
-
-```go
-package models
-
-import "time"
 
 type Note struct {
-    ID        int       `json:"id"`
-    UserID    int       `json:"user_id"`
-    Title     string    `json:"title" binding:"required,max=200"`
-    Content   string    `json:"content" binding:"required"`
-    Color     string    `json:"color" binding:"required,oneof=yellow blue green pink purple"`
-    Status    string    `json:"status" binding:"required,oneof=pending in-progress completed archived"`
-    Starred   bool      `json:"starred"`
-    CreatedAt time.Time `json:"created_at"`
-    UpdatedAt time.Time `json:"updated_at"`
+	ID        uint      `json:"id" gorm:"primarykey"`
+	UserID    uint      `json:"user_id" gorm:"not null;index"`
+	Title     string    `json:"title" gorm:"not null"`
+	Content   string    `json:"content"`
+	Color     string    `json:"color"`
+	Starred   bool      `json:"starred" gorm:"default:false"`
+	Status    string    `json:"status" gorm:"default:note"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	DeletedAt gorm.DeletedAt `json:"-" gorm:"index"`
 }
 
-type CreateNoteRequest struct {
-    Title   string `json:"title" binding:"required,max=200"`
-    Content string `json:"content" binding:"required"`
-    Color   string `json:"color" binding:"required,oneof=yellow blue green pink purple"`
-    Status  string `json:"status" binding:"required,oneof=pending in-progress completed archived"`
+type LoginRequest struct {
+	Email    string `json:"email" binding:"required,email"`
+	Password string `json:"password" binding:"required,min=6"`
 }
 
-type UpdateNoteRequest struct {
-    Title   string `json:"title" binding:"omitempty,max=200"`
-    Content string `json:"content" binding:"omitempty"`
-    Color   string `json:"color" binding:"omitempty,oneof=yellow blue green pink purple"`
-    Status  string `json:"status" binding:"omitempty,oneof=pending in-progress completed archived"`
-    Starred *bool  `json:"starred" binding:"omitempty"`
+type SignupRequest struct {
+	Email    string `json:"email" binding:"required,email"`
+	Password string `json:"password" binding:"required,min=6"`
+}
+
+type AuthResponse struct {
+	Token string `json:"token"`
+	User  User   `json:"user"`
 }
 ```
 
-### Authentication Middleware
+### Authentication Middleware (internal/handlers/auth_middleware.go)
 
 ```go
-package middleware
+package handlers
 
 import (
-    "net/http"
-    "strings"
-    
-    "github.com/gin-gonic/gin"
-    "github.com/golang-jwt/jwt/v5"
+	"net/http"
+	"notes-app/internal/db"
+	"notes-app/internal/models"
+	"notes-app/internal/utils"
+	"strings"
+
+	"github.com/gin-gonic/gin"
 )
 
-func AuthMiddleware(jwtSecret string) gin.HandlerFunc {
-    return func(c *gin.Context) {
-        authHeader := c.GetHeader("Authorization")
-        if authHeader == "" {
-            c.JSON(http.StatusUnauthorized, gin.H{"error": "Authorization header required"})
-            c.Abort()
-            return
-        }
-        
-        tokenString := strings.TrimPrefix(authHeader, "Bearer ")
-        
-        token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-            return []byte(jwtSecret), nil
-        })
-        
-        if err != nil || !token.Valid {
-            c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid token"})
-            c.Abort()
-            return
-        }
-        
-        claims, ok := token.Claims.(jwt.MapClaims)
-        if !ok {
-            c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid token claims"})
-            c.Abort()
-            return
-        }
-        
-        userID := int(claims["user_id"].(float64))
-        c.Set("user_id", userID)
-        c.Next()
-    }
+func AuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		// Get token from Authorization header
+		authHeader := c.GetHeader("Authorization")
+		if authHeader == "" {
+			utils.ErrorJSON(c, http.StatusUnauthorized, "Authorization header required")
+			c.Abort()
+			return
+		}
+
+		// Check if token starts with "Bearer "
+		if !strings.HasPrefix(authHeader, "Bearer ") {
+			utils.ErrorJSON(c, http.StatusUnauthorized, "Invalid authorization header format")
+			c.Abort()
+			return
+		}
+
+		// Extract token
+		tokenString := strings.TrimPrefix(authHeader, "Bearer ")
+
+		// Validate token
+		claims, err := models.ValidateJWT(tokenString)
+		if err != nil {
+			utils.ErrorJSON(c, http.StatusUnauthorized, "Invalid or expired token")
+			c.Abort()
+			return
+		}
+
+		// Get user ID from claims
+		userID, ok := claims["user_id"].(float64)
+		if !ok {
+			utils.ErrorJSON(c, http.StatusUnauthorized, "Invalid token claims")
+			c.Abort()
+			return
+		}
+
+		// Fetch user from database
+		var user models.User
+		if err := db.GetDB().First(&user, uint(userID)).Error; err != nil {
+			utils.ErrorJSON(c, http.StatusUnauthorized, "User not found")
+			c.Abort()
+			return
+		}
+
+		// Set user in context
+		c.Set("user", user)
+		c.Set("user_id", user.ID)
+
+		c.Next()
+	}
 }
 ```
 
@@ -611,41 +407,18 @@ func AuthMiddleware(jwtSecret string) gin.HandlerFunc {
 
 ### Schema
 
-**Users Table:**
-```sql
-CREATE TABLE users (
-    id SERIAL PRIMARY KEY,
-    email VARCHAR(255) UNIQUE NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+The tables are created by GORM's `AutoMigrate(&models.User{}, &models.Note{})` at startup. The resulting schema is roughly:
 
-CREATE INDEX idx_users_email ON users(email);
-```
+| Table | Columns | Indexes |
+|-------|---------|---------|
+| `users` | `id`, `email` (unique, not null), `password` (bcrypt hash), `created_at`, `updated_at` | unique index on `email` |
+| `notes` | `id`, `user_id` (not null), `title` (not null), `content`, `color`, `starred` (default false), `status` (default `note`), `created_at`, `updated_at`, `deleted_at` | `user_id`, `deleted_at` |
 
-**Notes Table:**
-```sql
-CREATE TABLE notes (
-    id SERIAL PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    title VARCHAR(200) NOT NULL,
-    content TEXT NOT NULL,
-    color VARCHAR(20) NOT NULL CHECK (color IN ('yellow', 'blue', 'green', 'pink', 'purple')),
-    status VARCHAR(20) NOT NULL CHECK (status IN ('pending', 'in-progress', 'completed', 'archived')),
-    starred BOOLEAN DEFAULT FALSE,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX idx_notes_user_id ON notes(user_id);
-CREATE INDEX idx_notes_status ON notes(status);
-CREATE INDEX idx_notes_starred ON notes(starred);
-CREATE INDEX idx_notes_created_at ON notes(created_at DESC);
-
--- Full-text search index
-CREATE INDEX idx_notes_search ON notes USING GIN(to_tsvector('english', title || ' ' || content));
-```
+- `color` stores a Tailwind color name such as `customyellow`, `customred`, `customgreen`, `customblue`, `custompurple`
+- `status` is one of `note`, `todo:inprogress`, `todo:done`, `todo:nostatus`
+- Neither is validated by the backend; any string is accepted
+- `DELETE` is a GORM soft delete (sets `deleted_at`)
+- There is no full-text search index; search happens in the browser
 
 ### Entity Relationship
 
@@ -654,8 +427,8 @@ CREATE INDEX idx_notes_search ON notes USING GIN(to_tsvector('english', title ||
 │     users       │
 ├─────────────────┤
 │ id (PK)         │
-│ email           │
-│ password_hash   │
+│ email (unique)  │
+│ password (hash) │
 │ created_at      │
 │ updated_at      │
 └─────────────────┘
@@ -668,7 +441,7 @@ CREATE INDEX idx_notes_search ON notes USING GIN(to_tsvector('english', title ||
 │     notes       │
 ├─────────────────┤
 │ id (PK)         │
-│ user_id (FK)    │
+│ user_id         │
 │ title           │
 │ content         │
 │ color           │
@@ -676,135 +449,63 @@ CREATE INDEX idx_notes_search ON notes USING GIN(to_tsvector('english', title ||
 │ starred         │
 │ created_at      │
 │ updated_at      │
+│ deleted_at      │
 └─────────────────┘
 ```
 
 ---
 
-## API Specification
+## API Summary
 
-### Authentication Endpoints
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| GET | `/health`, `/api/health` | No | Health check |
+| POST | `/api/auth/signup` | No | Create account, returns token + user |
+| POST | `/api/auth/login` | No | Log in, returns token + user |
+| GET | `/api/profile` | Yes | Current user |
+| GET | `/api/notes` | Yes | List the user's notes |
+| POST | `/api/notes` | Yes | Create a note |
+| GET | `/api/notes/:id` | Yes | Get one note |
+| PUT | `/api/notes/:id` | Yes | Update a note |
+| DELETE | `/api/notes/:id` | Yes | Delete (soft) a note |
+| PATCH | `/api/notes/:id/star` | Yes | Toggle starred |
 
-**POST /api/auth/register**
-```json
-Request:
-{
-  "email": "user@example.com",
-  "password": "securepassword"
-}
-
-Response (201):
-{
-  "user": {
-    "id": 1,
-    "email": "user@example.com",
-    "created_at": "2025-12-01T00:00:00Z"
-  },
-  "token": "eyJhbGciOiJIUzI1NiIs..."
-}
-```
-
-**POST /api/auth/login**
-```json
-Request:
-{
-  "email": "user@example.com",
-  "password": "securepassword"
-}
-
-Response (200):
-{
-  "user": {
-    "id": 1,
-    "email": "user@example.com"
-  },
-  "token": "eyJhbGciOiJIUzI1NiIs..."
-}
-```
-
-### Notes Endpoints
-
-**GET /api/notes**
-```
-Headers: Authorization: Bearer <token>
-
-Response (200):
-{
-  "notes": [
-    {
-      "id": 1,
-      "user_id": 1,
-      "title": "My Note",
-      "content": "Note content",
-      "color": "yellow",
-      "status": "pending",
-      "starred": false,
-      "created_at": "2025-12-01T00:00:00Z",
-      "updated_at": "2025-12-01T00:00:00Z"
-    }
-  ]
-}
-```
-
-**POST /api/notes**
-```json
-Headers: Authorization: Bearer <token>
-
-Request:
-{
-  "title": "New Note",
-  "content": "Note content",
-  "color": "blue",
-  "status": "pending"
-}
-
-Response (201):
-{
-  "id": 2,
-  "user_id": 1,
-  "title": "New Note",
-  "content": "Note content",
-  "color": "blue",
-  "status": "pending",
-  "starred": false,
-  "created_at": "2025-12-01T00:00:00Z",
-  "updated_at": "2025-12-01T00:00:00Z"
-}
-```
+Note responses are wrapped as `{"data": ...}`; auth responses are `{"token": ..., "user": ...}`; errors are `{"error": "..."}`. Full request/response details are in the [API Reference](08_API_REFERENCE.md).
 
 ---
 
 ## Authentication & Authorization
 
-### JWT Structure
+### JWT
 
-```
-Header:
-{
-  "alg": "HS256",
-  "typ": "JWT"
+`GenerateJWT` in `internal/models/auth.go`:
+
+```go
+// GenerateJWT generates a JWT token for a user
+func GenerateJWT(user User) (string, error) {
+	secret := []byte(os.Getenv("JWT_SECRET"))
+	
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id": user.ID,
+		"email":   user.Email,
+		"exp":     time.Now().Add(time.Hour * 24 * 7).Unix(), // 7 days
+		"iat":     time.Now().Unix(),
+	})
+
+	tokenString, err := token.SignedString(secret)
+	if err != nil {
+		return "", err
+	}
+
+	return tokenString, nil
 }
-
-Payload:
-{
-  "user_id": 1,
-  "email": "user@example.com",
-  "exp": 1733097600,
-  "iat": 1733011200
-}
-
-Signature:
-HMACSHA256(
-  base64UrlEncode(header) + "." + base64UrlEncode(payload),
-  secret
-)
 ```
 
-### Token Lifetime
-
-- **Expiration:** 24 hours from issuance
-- **Refresh:** Not implemented (future enhancement)
-- **Storage:** LocalStorage (frontend)
+- **Algorithm:** HS256, secret from the `JWT_SECRET` environment variable
+- **Expiration:** 7 days
+- **Refresh tokens / logout on the server:** not implemented (logout just deletes the token from localStorage)
+- **Storage:** browser localStorage
+- **Authorization:** every notes query filters on `user_id` from the token, so users only see their own notes
 
 ---
 
@@ -813,64 +514,44 @@ HMACSHA256(
 ### Note Creation Flow
 
 ```
-1. User fills NoteForm in React
+1. User fills in CreateNotePage (title, content, color, status)
    ↓
-2. Form validation (client-side)
+2. notesAPI.create() sends POST /api/notes with the Bearer token
    ↓
-3. POST /api/notes with JWT token
+3. Nginx proxies /api to backend-service:8080
    ↓
-4. AuthMiddleware verifies JWT
+4. AuthMiddleware validates the JWT and loads the user
    ↓
-5. Controller validates request body
+5. CreateNote binds the JSON (title required) and inserts the row with GORM
    ↓
-6. Service creates note in database
+6. 201 {"data": note} is returned
    ↓
-7. Response sent back to client
-   ↓
-8. UI updates with new note
+7. The page navigates back to the notes list
 ```
 
 ---
 
-## Performance Optimization
+## Known Limitations
 
-### Frontend
-- Code splitting with Vite
-- Lazy loading components
-- Debounced search
-- Optimistic UI updates
-
-### Backend
-- Database connection pooling
-- Prepared statements
-- Index optimization
-- Query result caching (planned)
-
-### Database
-- Indexes on frequently queried columns
-- Query optimization
-- Connection pooling
+- No automated tests (backend or frontend)
+- No pagination; `GET /api/notes` returns all of a user's notes
+- No input validation for `color` / `status`; title length is not limited
+- GORM logs every SQL statement (`logger.Info`), which is noisy in production
+- CORS only allows `http://localhost:3000`
+- No rate limiting on login/signup
+- The demo user is created on every fresh database
 
 ---
 
 ## Error Handling
 
-### Frontend Error Handling
+### Frontend
 
-```javascript
-try {
-  await notesService.createNote(noteData);
-  setSuccess('Note created successfully');
-} catch (error) {
-  if (error.response) {
-    setError(error.response.data.error);
-  } else {
-    setError('Network error. Please try again.');
-  }
-}
-```
+`apiRequest` throws an `Error` with the backend's `error` message for any non-2xx response; pages catch it, show the message, and on auth errors redirect to `/login`.
 
-### Backend Error Handling
+### Backend
+
+Handlers return JSON errors directly, for example:
 
 ```go
 if err := c.ShouldBindJSON(&req); err != nil {
@@ -878,6 +559,14 @@ if err := c.ShouldBindJSON(&req); err != nil {
     return
 }
 ```
+
+| Status | When |
+|--------|------|
+| 400 | Invalid JSON or failed binding (e.g. missing title, invalid email, password < 6 chars) |
+| 401 | Missing/invalid token, unknown user, wrong credentials |
+| 404 | Note not found or owned by another user |
+| 409 | Email already registered |
+| 500 | Database or token generation errors |
 
 ---
 
